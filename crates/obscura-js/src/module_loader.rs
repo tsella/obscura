@@ -371,6 +371,14 @@ type PageNetwork = Result<
     String,
 >;
 
+fn module_scheme_allowed(document_url: &ModuleSpecifier, requested: &ModuleSpecifier) -> bool {
+    match requested.scheme().to_ascii_lowercase().as_str() {
+        "http" | "https" | "data" => true,
+        "file" => document_url.scheme().eq_ignore_ascii_case("file"),
+        _ => false,
+    }
+}
+
 async fn fetch_module(
     url: String,
     proxy_configured: bool,
@@ -387,6 +395,13 @@ async fn fetch_module(
 
     let requested = ModuleSpecifier::parse(&url)
         .map_err(|e| io_err(format!("Invalid module URL {}: {}", url, e)))?;
+    if !module_scheme_allowed(&document_url, &requested) {
+        return Err(io_err(format!(
+            "Blocked cross-scheme ES module load from '{}' to '{}'",
+            document_url.scheme(),
+            requested.scheme()
+        )));
+    }
     static NEXT_MODULE_REQUEST_ID: std::sync::atomic::AtomicU64 =
         std::sync::atomic::AtomicU64::new(1);
     let request_id = format!("module-{}", NEXT_MODULE_REQUEST_ID.fetch_add(
@@ -609,5 +624,31 @@ mod tests {
         assert!(inflight.fetches.capacity() <= 128, "later sweeps must not scan a large stale table");
         assert!(inflight.fetches.values().all(|fetch| fetch.upgrade().is_none()), "registry entries must not keep canceled fetches alive");
         assert_eq!(loader.activity.pending.load(std::sync::atomic::Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn module_scheme_blocks_file_loads_from_http_documents() {
+        let https_doc = ModuleSpecifier::parse("https://example.com/page").unwrap();
+        let file_doc = ModuleSpecifier::parse("file:///tmp/index.html").unwrap();
+        let file_mod = ModuleSpecifier::parse("file:///etc/passwd").unwrap();
+        let https_mod = ModuleSpecifier::parse("https://cdn.example.com/app.js").unwrap();
+        let data_mod = ModuleSpecifier::parse("data:text/javascript,export default 1").unwrap();
+
+        assert!(
+            !module_scheme_allowed(&https_doc, &file_mod),
+            "https document must not load file:// ES modules"
+        );
+        assert!(
+            module_scheme_allowed(&https_doc, &https_mod),
+            "https document may load https:// ES modules"
+        );
+        assert!(
+            module_scheme_allowed(&https_doc, &data_mod),
+            "https document may load data: ES modules"
+        );
+        assert!(
+            module_scheme_allowed(&file_doc, &file_mod),
+            "file:// document may load sibling file:// ES modules"
+        );
     }
 }
