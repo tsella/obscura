@@ -1,11 +1,12 @@
-//! The SSRF policy every Obscura transport shares: which IP addresses an
-//! outbound request may never reach, and the process-wide env opt-in that
-//! lifts the restriction for local testing.
+//! The SSRF and scheme policy every Obscura transport and loader shares: which
+//! IP addresses an outbound request may never reach, which subresource schemes
+//! a document may load, and the process-wide env opt-in that lifts the private
+//! network restriction for local testing.
 //!
 //! This crate has no dependencies on purpose. `obscura-net` (reqwest and wreq
-//! transports) and `obscura-render` (the synchronous compatibility loader for
-//! images and fonts) both enforce the same deny-set from here, so the checks
-//! can never disagree.
+//! transports), `obscura-render` (the synchronous compatibility loader for
+//! images and fonts), `obscura-browser`, and `obscura-js` all enforce the same
+//! policy from here, so the checks can never disagree.
 
 use std::net::{IpAddr, Ipv4Addr};
 
@@ -134,6 +135,59 @@ pub fn is_forbidden_ip(ip: IpAddr) -> bool {
                 || (s[0] == 0x64 && s[1] == 0xff9b && s[2] == 1)
                 || (s[0] == 0x2001 && s[1] == 0x0db8)
                 || (s[0] == 0x3fff && s[1] & 0xf000 == 0)
+        }
+    }
+}
+
+/// Whether a document loaded from `document_scheme` (e.g. `Some("https")`,
+/// `Some("file")`, or `None` when no document URL is established) may fetch a
+/// subresource or ES module with `target_scheme`.
+///
+/// `http`, `https`, and `data` are permitted here (network destinations remain
+/// subject to [`is_forbidden_ip`]). `file` is permitted only when the document
+/// itself was loaded from `file`. Every other scheme (`javascript`, `chrome`,
+/// `ftp`, etc.) is refused.
+pub fn is_subresource_scheme_allowed(document_scheme: Option<&str>, target_scheme: &str) -> bool {
+    if target_scheme.eq_ignore_ascii_case("http")
+        || target_scheme.eq_ignore_ascii_case("https")
+        || target_scheme.eq_ignore_ascii_case("data")
+    {
+        return true;
+    }
+    if target_scheme.eq_ignore_ascii_case("file") {
+        return document_scheme.is_some_and(|scheme| scheme.eq_ignore_ascii_case("file"));
+    }
+    false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_subresource_scheme_allowed;
+
+    #[test]
+    fn subresource_scheme_policy_blocks_cross_scheme_file_loads() {
+        assert!(!is_subresource_scheme_allowed(Some("https"), "file"));
+        assert!(!is_subresource_scheme_allowed(Some("http"), "FILE"));
+        assert!(!is_subresource_scheme_allowed(Some("about"), "file"));
+        assert!(!is_subresource_scheme_allowed(Some("data"), "file"));
+        assert!(!is_subresource_scheme_allowed(None, "file"));
+    }
+
+    #[test]
+    fn subresource_scheme_policy_allows_web_data_and_same_scheme_file() {
+        assert!(is_subresource_scheme_allowed(Some("https"), "https"));
+        assert!(is_subresource_scheme_allowed(Some("https"), "http"));
+        assert!(is_subresource_scheme_allowed(Some("https"), "data"));
+        assert!(is_subresource_scheme_allowed(None, "HTTPS"));
+        assert!(is_subresource_scheme_allowed(Some("file"), "file"));
+        assert!(is_subresource_scheme_allowed(Some("FILE"), "File"));
+    }
+
+    #[test]
+    fn subresource_scheme_policy_rejects_unknown_schemes() {
+        for scheme in ["javascript", "chrome", "ftp", "blob", "ws", ""] {
+            assert!(!is_subresource_scheme_allowed(Some("https"), scheme), "{scheme}");
+            assert!(!is_subresource_scheme_allowed(Some("file"), scheme), "{scheme}");
         }
     }
 }
