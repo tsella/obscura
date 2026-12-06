@@ -1241,10 +1241,12 @@ async fn run_fetch(
         allow_private_network,
     );
     context.obey_robots = obey_robots;
-    // The browser layer refuses file:// unless the context opts in. A local
-    // user running `obscura fetch file://...` on their own files is the
-    // intended case; only network-facing servers (serve, mcp) keep it off.
-    context.set_allow_file_access(true);
+    // The browser layer refuses file:// unless the context opts in. Enable
+    // file:// access only when the user explicitly targeted a local file://
+    // URL so remote http(s) pages can never reach local files.
+    let target_is_file = url::Url::parse(url_str)
+        .is_ok_and(|u| u.scheme().eq_ignore_ascii_case("file"));
+    context.set_allow_file_access(target_is_file);
     let context = Arc::new(context);
     let mut page = Page::new("fetch-page".to_string(), context.clone());
     // Keep the browser's end-to-end navigation ceiling aligned with the CLI
@@ -1651,9 +1653,10 @@ async fn fetch_original_response(
         Arc::new(obscura_net::CookieJar::new()),
         proxy.as_deref(),
     );
-    // Same local-user opt-in as `fetch`: `--dump original file://...` reads
-    // the user's own file. The client refuses file:// unless told otherwise.
-    client.set_allow_file_access(true);
+    // Same local-user opt-in as `fetch`: allow `--dump original file://...`
+    // only when the target URL itself is file:// so http(s) redirects cannot
+    // pivot to local files.
+    client.set_allow_file_access(url.scheme().eq_ignore_ascii_case("file"));
     if let Some(ua) = user_agent {
         client.set_user_agent(&ua).await;
     }

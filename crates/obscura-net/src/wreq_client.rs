@@ -288,9 +288,10 @@ impl StealthHttpClient {
         }
 
         if let Some(proxy) = proxy_url {
-            if let Ok(p) = wreq::Proxy::all(proxy) {
-                builder = builder.proxy(p);
-            }
+            let p = wreq::Proxy::all(proxy).unwrap_or_else(|err| {
+                panic!("invalid proxy URL configured for StealthHttpClient: {err}")
+            });
+            builder = builder.proxy(p);
         }
 
         let client = builder.build().expect("failed to build wreq stealth client");

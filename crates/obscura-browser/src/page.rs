@@ -3032,6 +3032,16 @@ impl Page {
                                 .map(|url| url.to_string())
                                 .unwrap_or_else(|| src.clone())
                         };
+                        if !subresource_allowed(self.url.as_ref(), &full_url) {
+                            // Block cross-scheme file:// and non-web module loads from http(s)
+                            // documents, matching classic <script src> enforcement.
+                            tracing::warn!(
+                                "blocking cross-scheme <script type=\"module\" src>: page={} src={}",
+                                self.url_string(),
+                                full_url,
+                            );
+                            continue;
+                        }
                         tracing::info!("Preparing ES module graph: {}", full_url);
                         let result = match &mut self.js {
                             Some(js) => js.prepare_module(&full_url, prepare_budget_ms).await,
