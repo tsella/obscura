@@ -138,14 +138,10 @@ fn subresource_allowed(page_url: Option<&Url>, resource: &str) -> bool {
     let Ok(target) = Url::parse(resource) else {
         return false;
     };
-    let scheme = target.scheme().to_ascii_lowercase();
-    match scheme.as_str() {
-        "http" | "https" | "data" => true,
-        "file" => page_url
-            .map(|u| u.scheme().eq_ignore_ascii_case("file"))
-            .unwrap_or(false),
-        _ => false,
-    }
+    obscura_ssrf::is_subresource_scheme_allowed(
+        page_url.map(Url::scheme),
+        target.scheme(),
+    )
 }
 
 /// Compute the default `strict-origin-when-cross-origin` referrer value used
@@ -3036,9 +3032,13 @@ impl Page {
                             // Block cross-scheme file:// and non-web module loads from http(s)
                             // documents, matching classic <script src> enforcement.
                             tracing::warn!(
-                                "blocking cross-scheme <script type=\"module\" src>: page={} src={}",
-                                self.url_string(),
-                                full_url,
+                                page_scheme = self.url.as_ref().map(Url::scheme).unwrap_or("none"),
+                                target_scheme = Url::parse(&full_url)
+                                    .ok()
+                                    .as_ref()
+                                    .map(Url::scheme)
+                                    .unwrap_or("invalid"),
+                                "blocking cross-scheme <script type=\"module\" src>"
                             );
                             continue;
                         }

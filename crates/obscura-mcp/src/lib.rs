@@ -1375,16 +1375,23 @@ fn tool_close(state: &mut BrowserState) -> Result<String, String> {
 
 // ===== Tier 1 agent-UX additions =====
 
-/// Convert the rendered page to Markdown by running the JS-side converter
-/// already used by `obscura fetch --dump markdown`. More token-dense than
+/// Convert the rendered page to Markdown directly from the Rust `DomTree`
+/// outside the untrusted page V8 realm. More token-dense than
 /// browser_snapshot for content-heavy pages (article bodies, docs sites).
 fn tool_markdown(args: &Value, state: &mut BrowserState) -> Result<String, String> {
     let max_chars = args.get("max_chars").and_then(Value::as_u64).map(|n| n as usize)
         .unwrap_or(DEFAULT_TEXT_LIMIT);
     let page = state.page_mut();
-    let result = evaluate_tool_script(page, obscura_browser::HTML_TO_MARKDOWN_JS)?;
-    let md = result.as_str().unwrap_or_default();
-    Ok(truncate(md, max_chars))
+    let md = page
+        .with_dom(|dom| {
+            obscura_dom::extract_document(
+                dom,
+                obscura_dom::OutputFormat::Markdown,
+                obscura_dom::ExtractionPolicy::ReadableContent,
+            )
+        })
+        .unwrap_or_default();
+    Ok(truncate(&md, max_chars))
 }
 
 /// Enumerate every `<a href>` on the page. One JSON object per line so
@@ -2280,7 +2287,12 @@ async fn fetch_web_search(
     keyless: bool,
 ) -> Result<Value, String> {
     // The context's client carries the configured proxy, CA roots and SSRF guard.
-    let client = state.context.http_client.request_client().await;
+    let client = state
+        .context
+        .http_client
+        .request_client()
+        .await
+        .map_err(|error| format!("web search client error: {error}"))?;
     let mut builder = client.post(request.url).body(request.body);
     for (name, value) in request.headers {
         builder = builder.header(name, value);

@@ -332,18 +332,15 @@ fn merge_proxy(global_proxy: Option<String>, command_proxy: Option<String>) -> O
 // Proxy URLs often carry USER:PASS; keep them out of logs. Uses the last '@' so
 // an unencoded '@' or '/' in the password still cannot leak.
 fn redact_proxy_url(proxy: &str) -> String {
-    let (scheme, rest) = match proxy.split_once("://") {
-        Some((scheme, rest)) => (Some(scheme), rest),
-        None => (None, proxy),
-    };
-    let tail = match rest.rfind('@') {
-        Some(at) => &rest[at + 1..],
-        None => rest,
-    };
-    match scheme {
-        Some(scheme) => format!("{scheme}://{tail}"),
-        None => tail.to_string(),
+    obscura_net::redact_proxy_url(proxy)
+}
+
+fn validate_optional_proxy(proxy: Option<&str>) -> anyhow::Result<()> {
+    if let Some(proxy) = proxy {
+        obscura_net::validate_proxy_url(proxy)
+            .map_err(|err| anyhow::anyhow!("Invalid --proxy: {err}"))?;
     }
+    Ok(())
 }
 
 fn merge_user_agent(
@@ -502,6 +499,7 @@ async fn run_cli() -> anyhow::Result<()> {
         }) => {
             let user_agent = merge_user_agent(global_user_agent.clone(), user_agent);
             let storage_dir = merge_storage_dir(global_storage_dir.clone(), storage_dir);
+            validate_optional_proxy(global_proxy.as_deref())?;
             let policy = pool::RecyclePolicy {
                 max_connections: worker_max_connections,
                 max_rss_mb: worker_max_rss,
@@ -521,6 +519,7 @@ async fn run_cli() -> anyhow::Result<()> {
                     .ok()
                     .filter(|s| !s.is_empty())
             });
+            validate_optional_proxy(proxy.as_deref())?;
             configure_font_directories(&font_dirs)?;
             if ready_file.is_some() && workers != 1 {
                 anyhow::bail!("--ready-file requires --workers 1");
@@ -598,6 +597,7 @@ async fn run_cli() -> anyhow::Result<()> {
         }) => {
             let user_agent = merge_user_agent(global_user_agent.clone(), user_agent);
             let storage_dir = merge_storage_dir(global_storage_dir.clone(), storage_dir);
+            validate_optional_proxy(global_proxy.as_deref())?;
             if let Some(file) = file {
                 if url.is_some() {
                     anyhow::bail!("Pass URLs via a positional argument or --file, not both.");
@@ -662,6 +662,7 @@ async fn run_cli() -> anyhow::Result<()> {
             timeout,
             quiet,
         }) => {
+            validate_optional_proxy(global_proxy.as_deref())?;
             run_parallel_scrape(
                 urls,
                 eval,
@@ -687,6 +688,7 @@ async fn run_cli() -> anyhow::Result<()> {
             let user_agent = merge_user_agent(global_user_agent.clone(), user_agent);
             configure_font_directories(&font_dirs)?;
             let mcp_proxy = merge_proxy(global_proxy.clone(), proxy);
+            validate_optional_proxy(mcp_proxy.as_deref())?;
             // `obscura mcp` builds its BrowserContext from the environment, so
             // the global profile flag has to be handed over explicitly.
             if let Some(ref dir) = global_storage_dir {
@@ -702,6 +704,7 @@ async fn run_cli() -> anyhow::Result<()> {
             }
         }
         None => {
+            validate_optional_proxy(args.proxy.as_deref())?;
             print_banner(args.port);
             if let Some(ref proxy) = args.proxy {
                 tracing::info!("Using proxy: {}", redact_proxy_url(proxy));
@@ -1594,9 +1597,9 @@ async fn run_fetch(
 
     let rendered = match dump {
         DumpFormat::Html => dump_html(&page),
-        DumpFormat::Text => dump_text(&mut page),
+        DumpFormat::Text => dump_text(&page),
         DumpFormat::Links => dump_links(&page),
-        DumpFormat::Markdown => dump_markdown(&mut page),
+        DumpFormat::Markdown => dump_markdown(&page),
         DumpFormat::Assets => dump_assets(&page),
         DumpFormat::Cookies => dump_cookies(&page),
         // Handled above via the short-circuit branch; unreachable here.
@@ -1635,11 +1638,12 @@ async fn fetch_original_response(
             // CLI mirrors --allow-private-network into
             // OBSCURA_ALLOW_PRIVATE_NETWORK at startup, which this client
             // honours.
-            let client = obscura_net::StealthHttpClient::with_proxy(
+            let client = obscura_net::StealthHttpClient::try_with_proxy(
                 Arc::new(obscura_net::CookieJar::new()),
                 proxy.as_deref(),
                 false,
             )
+            .map_err(|err| anyhow::anyhow!("Invalid --proxy: {err}"))?
             .with_user_agent(user_agent);
             return match timeout(Duration::from_secs(timeout_secs), client.fetch(&url)).await {
                 Ok(Ok(resp)) => Ok(resp),
@@ -1914,161 +1918,26 @@ fn dump_html(page: &Page) -> String {
     .unwrap_or_default()
 }
 
-fn dump_text(page: &mut Page) -> String {
+fn dump_text(page: &Page) -> String {
     page.with_dom(|dom| {
-        if let Ok(Some(body)) = dom.query_selector("body") {
-            let text = extract_readable_text(dom, body);
-            text.trim().to_string()
-        } else {
-            String::new()
-        }
+        obscura_dom::extract_document(
+            dom,
+            obscura_dom::OutputFormat::Text,
+            obscura_dom::ExtractionPolicy::ReadableContent,
+        )
     })
     .unwrap_or_default()
 }
 
-fn dump_markdown(page: &mut Page) -> String {
-    let result = page.evaluate(obscura_browser::HTML_TO_MARKDOWN_JS);
-    result.as_str().unwrap_or_default().to_string()
-}
-
-fn is_html_whitespace(c: char) -> bool {
-    matches!(c, '\t' | '\n' | '\x0C' | '\r' | ' ')
-}
-
-fn append_readable_text_segment(result: &mut String, pending_space: &mut bool, contents: &str) {
-    let trimmed = contents.trim_matches(is_html_whitespace);
-    if trimmed.is_empty() {
-        if contents.chars().any(is_html_whitespace) {
-            *pending_space = true;
-        }
-        return;
-    }
-
-    let begins_with_space = contents.chars().next().is_some_and(is_html_whitespace);
-    let result_ends_with_space = result.chars().next_back().is_some_and(char::is_whitespace);
-    if (*pending_space || begins_with_space) && !result.is_empty() && !result_ends_with_space {
-        result.push(' ');
-    }
-    result.push_str(trimmed);
-    *pending_space = contents.chars().next_back().is_some_and(is_html_whitespace);
-}
-
-fn extract_readable_text(dom: &obscura_dom::DomTree, node_id: obscura_dom::NodeId) -> String {
-    use obscura_dom::NodeData;
-
-    // Iterative DFS over an explicit work stack. A recursive walk overflowed the
-    // call stack (a hard abort, not a catchable panic) on deeply nested pages,
-    // taking down the process on `--dump text` (issue #362, the CLI counterpart
-    // of the serialize/textContent paths made iterative in obscura-dom). A
-    // `Newline` work item emits a block element's trailing newline after its
-    // children, matching the old pre/post-recursion output exactly.
-    enum Work {
-        Visit(obscura_dom::NodeId),
-        Newline,
-    }
-
-    // Defense-in-depth cap mirroring DomTree::descendants; never reached on a
-    // valid tree since append_child / insert_before reject cycles.
-    const MAX_NODES: usize = 5_000_000;
-
-    let mut result = String::new();
-    let mut pending_space = false;
-    let mut stack: Vec<Work> = vec![Work::Visit(node_id)];
-    let mut visited = 0usize;
-
-    while let Some(work) = stack.pop() {
-        let id = match work {
-            Work::Newline => {
-                result.push('\n');
-                pending_space = false;
-                continue;
-            }
-            Work::Visit(id) => id,
-        };
-
-        visited += 1;
-        if visited > MAX_NODES {
-            break;
-        }
-
-        let node = match dom.get_node(id) {
-            Some(n) => n,
-            None => continue,
-        };
-
-        match &node.data {
-            NodeData::Text { contents } => {
-                append_readable_text_segment(&mut result, &mut pending_space, contents);
-            }
-            NodeData::Element { name, .. } => {
-                let tag = name.local.as_ref();
-
-                // Boilerplate elements rarely contain content the user wants to
-                // scrape — strip them so `--dump text` returns the article body
-                // instead of menus, footers, and cookie banners.
-                if matches!(
-                    tag,
-                    "script" | "style" | "nav" | "header" | "footer" | "aside"
-                ) {
-                    continue;
-                }
-
-                let is_block = matches!(
-                    tag,
-                    "div"
-                        | "p"
-                        | "h1"
-                        | "h2"
-                        | "h3"
-                        | "h4"
-                        | "h5"
-                        | "h6"
-                        | "li"
-                        | "tr"
-                        | "br"
-                        | "hr"
-                        | "blockquote"
-                        | "pre"
-                        | "section"
-                        | "article"
-                        | "header"
-                        | "footer"
-                        | "nav"
-                        | "main"
-                        | "aside"
-                        | "figure"
-                        | "figcaption"
-                        | "table"
-                        | "thead"
-                        | "tbody"
-                        | "tfoot"
-                        | "dl"
-                        | "dt"
-                        | "dd"
-                        | "ul"
-                        | "ol"
-                );
-
-                if is_block {
-                    result.push('\n');
-                    pending_space = false;
-                    // Processed after all children (stack is LIFO): the trailing newline.
-                    stack.push(Work::Newline);
-                }
-                // Push children in reverse so they pop in document order.
-                for child_id in dom.children(id).into_iter().rev() {
-                    stack.push(Work::Visit(child_id));
-                }
-            }
-            _ => {
-                for child_id in dom.children(id).into_iter().rev() {
-                    stack.push(Work::Visit(child_id));
-                }
-            }
-        }
-    }
-
-    result
+fn dump_markdown(page: &Page) -> String {
+    page.with_dom(|dom| {
+        obscura_dom::extract_document(
+            dom,
+            obscura_dom::OutputFormat::Markdown,
+            obscura_dom::ExtractionPolicy::ReadableContent,
+        )
+    })
+    .unwrap_or_default()
 }
 
 async fn run_parallel_scrape(
@@ -2475,10 +2344,10 @@ fn dump_assets(page: &Page) -> String {
 mod tests {
     use super::{
         configure_fetch_navigation_timeout, effective_v8_flags, extract_assets,
-        extract_readable_text, fetch_original_bytes, is_quiet_command, link_kind_from_rel,
+        fetch_original_bytes, is_quiet_command, link_kind_from_rel,
         merge_proxy, merge_storage_dir, merge_user_agent, normalize_v8_flags, read_urls_from_file,
-        redact_proxy_url, resolve_asset_url, select_log_filter, write_or_print,
-        write_or_print_bytes, Args, Command, DumpFormat, DEFAULT_V8_FLAGS,
+        redact_proxy_url, resolve_asset_url, select_log_filter, validate_optional_proxy,
+        write_or_print, write_or_print_bytes, Args, Command, DumpFormat, DEFAULT_V8_FLAGS,
     };
     use clap::Parser;
     use obscura_dom::parse_html;
@@ -3138,15 +3007,14 @@ mod tests {
 
     fn body_text(html: &str) -> String {
         let dom = parse_html(html);
-        let body = dom
-            .query_selector("body")
-            .ok()
-            .flatten()
-            .expect("body must exist");
-        extract_readable_text(&dom, body)
-            .split_whitespace()
-            .collect::<Vec<_>>()
-            .join(" ")
+        obscura_dom::extract_document(
+            &dom,
+            obscura_dom::OutputFormat::Text,
+            obscura_dom::ExtractionPolicy::ReadableContent,
+        )
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
     }
 
     #[test]
@@ -3215,6 +3083,18 @@ mod tests {
         assert_eq!(
             redact_proxy_url("http://gate.example:8080"),
             "http://gate.example:8080"
+        );
+    }
+
+    #[test]
+    fn validate_optional_proxy_rejects_invalid_and_redacts_credentials() {
+        assert!(validate_optional_proxy(None).is_ok());
+        assert!(validate_optional_proxy(Some("http://gate.example:8080")).is_ok());
+        let err = validate_optional_proxy(Some("http://user:s3cr3t@:bad"))
+            .expect_err("malformed proxy must be rejected");
+        assert!(
+            !err.to_string().contains("s3cr3t"),
+            "error must not leak credentials: {err}"
         );
     }
 

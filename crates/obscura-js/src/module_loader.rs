@@ -352,14 +352,6 @@ type PageNetwork = Result<
     String,
 >;
 
-fn module_scheme_allowed(document_url: &ModuleSpecifier, requested: &ModuleSpecifier) -> bool {
-    match requested.scheme().to_ascii_lowercase().as_str() {
-        "http" | "https" | "data" => true,
-        "file" => document_url.scheme().eq_ignore_ascii_case("file"),
-        _ => false,
-    }
-}
-
 async fn fetch_module(
     url: String,
     proxy_url: Option<String>,
@@ -376,7 +368,10 @@ async fn fetch_module(
 
     let requested = ModuleSpecifier::parse(&url)
         .map_err(|e| io_err(format!("Invalid module URL {}: {}", url, e)))?;
-    if !module_scheme_allowed(&document_url, &requested) {
+    if !obscura_ssrf::is_subresource_scheme_allowed(
+        Some(document_url.scheme()),
+        requested.scheme(),
+    ) {
         return Err(io_err(format!(
             "Blocked cross-scheme ES module load from '{}' to '{}'",
             document_url.scheme(),
@@ -575,19 +570,31 @@ mod tests {
         let data_mod = ModuleSpecifier::parse("data:text/javascript,export default 1").unwrap();
 
         assert!(
-            !module_scheme_allowed(&https_doc, &file_mod),
+            !obscura_ssrf::is_subresource_scheme_allowed(
+                Some(https_doc.scheme()),
+                file_mod.scheme(),
+            ),
             "https document must not load file:// ES modules"
         );
         assert!(
-            module_scheme_allowed(&https_doc, &https_mod),
+            obscura_ssrf::is_subresource_scheme_allowed(
+                Some(https_doc.scheme()),
+                https_mod.scheme(),
+            ),
             "https document may load https:// ES modules"
         );
         assert!(
-            module_scheme_allowed(&https_doc, &data_mod),
+            obscura_ssrf::is_subresource_scheme_allowed(
+                Some(https_doc.scheme()),
+                data_mod.scheme(),
+            ),
             "https document may load data: ES modules"
         );
         assert!(
-            module_scheme_allowed(&file_doc, &file_mod),
+            obscura_ssrf::is_subresource_scheme_allowed(
+                Some(file_doc.scheme()),
+                file_mod.scheme(),
+            ),
             "file:// document may load sibling file:// ES modules"
         );
     }
