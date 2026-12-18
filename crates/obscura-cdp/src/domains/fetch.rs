@@ -9,8 +9,37 @@ pub struct PausedRequest {
     pub url: String,
     pub method: String,
     pub headers: HashMap<String, String>,
+    pub post_data: Option<String>,
     pub resource_type: String,
     pub resolver: tokio::sync::oneshot::Sender<FetchResolution>,
+}
+
+/// Build the CDP `Network.Request` object shared by `Network.requestWillBeSent`
+/// and `Fetch.requestPaused`. Includes bounded UTF-8 `"postData"` (<= 64 KiB)
+/// and `"hasPostData": true` whenever a non-empty request body is present.
+pub(crate) fn build_cdp_request_payload(
+    url: &str,
+    method: &str,
+    headers: &HashMap<String, String>,
+    post_data: Option<&str>,
+) -> Value {
+    let mut request = json!({
+        "url": url,
+        "method": method,
+        "headers": headers,
+        "initialPriority": "High",
+        "referrerPolicy": "strict-origin-when-cross-origin",
+    });
+    if let Some(bounded) = post_data.and_then(|data| {
+        obscura_js::ops::bounded_utf8_post_data(
+            data.as_bytes(),
+            obscura_js::ops::MAX_INTERCEPTED_POST_DATA_BYTES,
+        )
+    }) {
+        request["hasPostData"] = json!(true);
+        request["postData"] = json!(bounded);
+    }
+    request
 }
 
 pub enum FetchResolution {
@@ -290,6 +319,7 @@ mod tests {
                 url: "https://example.test/".to_string(),
                 method: "GET".to_string(),
                 headers: HashMap::new(),
+                post_data: None,
                 resource_type: "Fetch".to_string(),
                 resolver: tx,
             },
@@ -361,5 +391,35 @@ mod tests {
             }
             _ => panic!("expected FetchResolution::Fulfill"),
         }
+    }
+
+    #[test]
+    fn build_cdp_request_payload_omits_post_data_when_absent_or_empty() {
+        let headers = HashMap::new();
+        for post_data in [None, Some("")] {
+            let payload = build_cdp_request_payload("https://example.test/api", "GET", &headers, post_data);
+            assert!(payload.get("postData").is_none());
+            assert!(payload.get("hasPostData").is_none());
+        }
+    }
+
+    #[test]
+    fn build_cdp_request_payload_includes_bounded_utf8_post_data() {
+        let headers = HashMap::from([("content-type".to_string(), "application/json".to_string())]);
+        let small = r#"{"query":"mutation Book { createBooking }"}"#;
+        let payload = build_cdp_request_payload("https://example.test/graphql", "POST", &headers, Some(small));
+        assert_eq!(payload["hasPostData"], json!(true));
+        assert_eq!(payload["postData"], json!(small));
+
+        // 65_534 ASCII bytes + 4-byte emoji + trailing text must truncate at 65_534.
+        let mut oversized = "a".repeat(obscura_js::ops::MAX_INTERCEPTED_POST_DATA_BYTES - 2);
+        oversized.push('😀');
+        oversized.push_str("tail");
+        let payload = build_cdp_request_payload("https://example.test/graphql", "POST", &headers, Some(&oversized));
+        assert_eq!(payload["hasPostData"], json!(true));
+        let emitted = payload["postData"].as_str().expect("postData must be a UTF-8 string");
+        assert_eq!(emitted.len(), obscura_js::ops::MAX_INTERCEPTED_POST_DATA_BYTES - 2);
+        assert!(emitted.len() <= obscura_js::ops::MAX_INTERCEPTED_POST_DATA_BYTES);
+        assert!(emitted.bytes().all(|b| b == b'a'));
     }
 }
