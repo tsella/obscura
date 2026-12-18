@@ -456,6 +456,7 @@ async fn run_cli() -> anyhow::Result<()> {
         .with_writer(std::io::stderr)
         .init();
 
+    let user_v8_flags = normalize_v8_flags(args.v8_flags.as_deref());
     let v8_flags = effective_v8_flags(args.v8_flags.as_deref());
     tracing::debug!("V8 flags: {}", v8_flags);
     obscura_js::set_v8_flags(&v8_flags);
@@ -559,6 +560,7 @@ async fn run_cli() -> anyhow::Result<()> {
                     user_agent,
                     font_dirs,
                     max_connections,
+                    user_v8_flags,
                     policy,
                     Duration::from_secs(worker_drain_timeout),
                 )
@@ -893,6 +895,57 @@ async fn supervise_worker(
     }
 }
 
+struct ServeWorkerLaunchConfig {
+    exe: std::path::PathBuf,
+    public_host: String,
+    public_port: u16,
+    proxy: Option<String>,
+    stealth: bool,
+    user_agent: Option<String>,
+    font_dirs: Vec<std::path::PathBuf>,
+    max_connections: usize,
+    v8_flags: Option<String>,
+}
+
+fn build_serve_worker_command(config: &ServeWorkerLaunchConfig, worker_port: u16) -> TokioCommand {
+    let mut cmd = TokioCommand::new(&config.exe);
+    cmd.kill_on_drop(true);
+    // `--v8-flags` is a non-global top-level flag on `Args`, so it must appear
+    // before the `serve` subcommand for every spawned/recycled worker.
+    if let Some(flags) = normalize_v8_flags(config.v8_flags.as_deref()) {
+        cmd.arg("--v8-flags").arg(flags);
+    }
+    cmd.arg("serve").arg("--port").arg(worker_port.to_string());
+    // Same limit per worker, not split: connections are not spread evenly,
+    // so a split would refuse clients while other workers have room.
+    cmd.arg("--max-connections").arg(config.max_connections.to_string());
+    // Workers receive the client-facing Host header through the TCP
+    // load balancer. Let their CDP security gate accept that public port
+    // while it continues to reject foreign hosts and browser origins.
+    cmd.env("OBSCURA_CDP_FORWARDED_HOST", &config.public_host);
+    cmd.env("OBSCURA_CDP_FORWARDED_PORT", config.public_port.to_string());
+    if let Some(ref p) = config.proxy {
+        // Pass the proxy (which may embed credentials) via the environment,
+        // not argv. A --proxy flag is visible in `ps`/`/proc/<pid>/cmdline`
+        // to any local user; OBSCURA_PROXY is only readable by the owner
+        // (issue #366). The worker's serve path reads this env as a fallback.
+        cmd.env("OBSCURA_PROXY", p);
+    }
+    if let Some(ref ua) = config.user_agent {
+        cmd.arg("--user-agent").arg(ua);
+    }
+    for directory in &config.font_dirs {
+        cmd.arg("--font-dir").arg(directory);
+    }
+    if config.stealth {
+        cmd.arg("--stealth");
+    }
+    cmd.stdout(std::process::Stdio::null());
+    cmd.stderr(std::process::Stdio::inherit());
+    cmd
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn run_multi_worker_serve(
     port: u16,
     host: String,
@@ -902,6 +955,7 @@ async fn run_multi_worker_serve(
     user_agent: Option<String>,
     font_dirs: Vec<std::path::PathBuf>,
     max_connections: usize,
+    v8_flags: Option<String>,
     policy: pool::RecyclePolicy,
     drain_timeout: Duration,
 ) -> anyhow::Result<()> {
@@ -925,38 +979,19 @@ async fn run_multi_worker_serve(
         let worker_port = reservation.local_addr()?.port();
         reservations.push((worker_port, reservation));
     }
-    let host_for_workers = host.clone();
+    let launch_config = Arc::new(ServeWorkerLaunchConfig {
+        exe,
+        public_host: host.clone(),
+        public_port: port,
+        proxy,
+        stealth,
+        user_agent,
+        font_dirs,
+        max_connections,
+        v8_flags,
+    });
     let make_cmd: WorkerCommand = Arc::new(move |worker_port: u16| {
-        let mut cmd = TokioCommand::new(&exe);
-        cmd.kill_on_drop(true);
-        cmd.arg("serve").arg("--port").arg(worker_port.to_string());
-        // Same limit per worker, not split: connections are not spread evenly,
-        // so a split would refuse clients while other workers have room.
-        cmd.arg("--max-connections").arg(max_connections.to_string());
-        // Workers receive the client-facing Host header through the TCP
-        // load balancer. Let their CDP security gate accept that public port
-        // while it continues to reject foreign hosts and browser origins.
-        cmd.env("OBSCURA_CDP_FORWARDED_HOST", &host_for_workers);
-        cmd.env("OBSCURA_CDP_FORWARDED_PORT", port.to_string());
-        if let Some(ref p) = proxy {
-            // Pass the proxy (which may embed credentials) via the environment,
-            // not argv. A --proxy flag is visible in `ps`/`/proc/<pid>/cmdline`
-            // to any local user; OBSCURA_PROXY is only readable by the owner
-            // (issue #366). The worker's serve path reads this env as a fallback.
-            cmd.env("OBSCURA_PROXY", p);
-        }
-        if let Some(ref ua) = user_agent {
-            cmd.arg("--user-agent").arg(ua);
-        }
-        for directory in &font_dirs {
-            cmd.arg("--font-dir").arg(directory);
-        }
-        if stealth {
-            cmd.arg("--stealth");
-        }
-        cmd.stdout(std::process::Stdio::null());
-        cmd.stderr(std::process::Stdio::inherit());
-        cmd
+        build_serve_worker_command(&launch_config, worker_port)
     });
     let mut children = Vec::new();
 
@@ -2343,11 +2378,12 @@ fn dump_assets(page: &Page) -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        configure_fetch_navigation_timeout, effective_v8_flags, extract_assets,
-        fetch_original_bytes, is_quiet_command, link_kind_from_rel,
-        merge_proxy, merge_storage_dir, merge_user_agent, normalize_v8_flags, read_urls_from_file,
+        build_serve_worker_command, configure_fetch_navigation_timeout, effective_v8_flags,
+        extract_assets, fetch_original_bytes, is_quiet_command, link_kind_from_rel, merge_proxy,
+        merge_storage_dir, merge_user_agent, normalize_v8_flags, read_urls_from_file,
         redact_proxy_url, resolve_asset_url, select_log_filter, validate_optional_proxy,
-        write_or_print, write_or_print_bytes, Args, Command, DumpFormat, DEFAULT_V8_FLAGS,
+        write_or_print, write_or_print_bytes, Args, Command, DumpFormat, ServeWorkerLaunchConfig,
+        DEFAULT_V8_FLAGS,
     };
     use clap::Parser;
     use obscura_dom::parse_html;
@@ -2884,6 +2920,65 @@ mod tests {
         let merged = effective_v8_flags(Some("--expose-gc"));
         assert!(merged.contains(DEFAULT_V8_FLAGS));
         assert!(merged.contains("--expose-gc"));
+    }
+
+    #[test]
+    fn serve_worker_command_forwards_v8_flags_before_serve_subcommand() {
+        let config = ServeWorkerLaunchConfig {
+            exe: std::path::PathBuf::from("obscura"),
+            public_host: "127.0.0.1".to_string(),
+            public_port: 9222,
+            proxy: None,
+            stealth: true,
+            user_agent: None,
+            font_dirs: Vec::new(),
+            max_connections: 16,
+            v8_flags: Some("  --max-old-space-size=192 --expose-gc  ".to_string()),
+        };
+        let cmd = build_serve_worker_command(&config, 41234);
+        let std_cmd = cmd.as_std();
+        let argv: Vec<String> = std::iter::once("obscura".to_string())
+            .chain(std_cmd.get_args().map(|a| a.to_string_lossy().into_owned()))
+            .collect();
+
+        let v8_pos = argv.iter().position(|a| a == "--v8-flags").expect("--v8-flags must be forwarded");
+        let serve_pos = argv.iter().position(|a| a == "serve").expect("serve subcommand missing");
+        assert!(v8_pos < serve_pos, "--v8-flags must precede `serve`: {argv:?}");
+
+        let parsed = Args::try_parse_from(&argv).expect("worker argv must parse cleanly via clap");
+        assert_eq!(parsed.v8_flags.as_deref(), Some("--max-old-space-size=192 --expose-gc"));
+        assert!(parsed.stealth);
+        match parsed.command {
+            Some(Command::Serve { port, max_connections, .. }) => {
+                assert_eq!(port, 41234);
+                assert_eq!(max_connections, 16);
+            }
+            _ => panic!("expected Serve subcommand"),
+        }
+    }
+
+    #[test]
+    fn serve_worker_command_omits_v8_flags_when_unset_or_blank() {
+        for v8_flags in [None, Some(String::new()), Some("   \t ".to_string())] {
+            let config = ServeWorkerLaunchConfig {
+                exe: std::path::PathBuf::from("obscura"),
+                public_host: "127.0.0.1".to_string(),
+                public_port: 9222,
+                proxy: None,
+                stealth: false,
+                user_agent: None,
+                font_dirs: Vec::new(),
+                max_connections: 8,
+                v8_flags,
+            };
+            let cmd = build_serve_worker_command(&config, 41235);
+            let argv: Vec<String> = std::iter::once("obscura".to_string())
+                .chain(cmd.as_std().get_args().map(|a| a.to_string_lossy().into_owned()))
+                .collect();
+            assert!(!argv.iter().any(|a| a == "--v8-flags"), "unexpected --v8-flags in {argv:?}");
+            let parsed = Args::try_parse_from(&argv).expect("worker argv must parse cleanly");
+            assert!(parsed.v8_flags.is_none());
+        }
     }
 
     #[test]
