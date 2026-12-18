@@ -2003,13 +2003,12 @@ fn emit_routed_intercepted_request(
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
         .as_secs_f64();
-    let request = json!({
-        "url": intercepted.url,
-        "method": intercepted.method,
-        "headers": intercepted.headers,
-        "initialPriority": "High",
-        "referrerPolicy": "strict-origin-when-cross-origin",
-    });
+    let request = crate::domains::fetch::build_cdp_request_payload(
+        &intercepted.url,
+        &intercepted.method,
+        &intercepted.headers,
+        intercepted.post_data.as_deref(),
+    );
     let request_will_be_sent = json!({
         "method": "Network.requestWillBeSent",
         "params": {
@@ -2362,8 +2361,14 @@ fn handle_fetch_resolution(
                             if let Some(body) = body {
                                 route.request["hasPostData"] = json!(true);
                                 route.request["postDataEntries"] = json!([{"bytes": BASE64.encode(&body)}]);
-                                if let Ok(text) = std::str::from_utf8(&body) { route.request["postData"] = json!(text); }
-                                else { route.request.as_object_mut().unwrap().remove("postData"); }
+                                if let Some(text) = obscura_js::ops::bounded_utf8_post_data(
+                                    &body,
+                                    obscura_js::ops::MAX_INTERCEPTED_POST_DATA_BYTES,
+                                ) {
+                                    route.request["postData"] = json!(text);
+                                } else {
+                                    route.request.as_object_mut().unwrap().remove("postData");
+                                }
                                 route.body = Some(body);
                             }
                             advance_fetch_intercept(resolver, reply_tx, intercepted_paused);
@@ -3471,7 +3476,7 @@ mod tests {
         let (resolver, _resolution) = tokio::sync::oneshot::channel();
         let intercepted = obscura_js::ops::InterceptedRequest {
             request_id: "fetch-1".into(), page_id: page.clone(), url: "https://example.test/data".into(),
-            method: "GET".into(), headers: Default::default(), resource_type: "Fetch".into(), resolver,
+            method: "GET".into(), headers: Default::default(), post_data: None, resource_type: "Fetch".into(), resolver,
         };
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
         let mut paused = HashMap::new();
@@ -3487,7 +3492,58 @@ mod tests {
         assert_eq!(pause["sessionId"], "driver");
         assert_eq!(paused.len(), 1);
         assert!(paused.contains_key("fetch-1"));
+        assert!(pause["params"]["request"].get("postData").is_none());
         assert!(rx.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn intercepted_post_request_emits_bounded_post_data_in_request_paused() {
+        let mut ctx = crate::dispatch::CdpContext::new();
+        let page = ctx.create_page();
+        ctx.sessions.insert("driver".into(), page.clone());
+        crate::domains::fetch::handle("enable", &json!({}), &mut ctx, &Some("driver".into())).await.unwrap();
+
+        let body = r#"{"operationName":"CreateBooking","query":"mutation { createBooking { id } }"}"#;
+        let (resolver, _resolution) = tokio::sync::oneshot::channel();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut paused = HashMap::new();
+        super::emit_intercepted_request(obscura_js::ops::InterceptedRequest {
+            request_id: "fetch-post-1".into(),
+            page_id: page.clone(),
+            url: "https://example.test/graphql".into(),
+            method: "POST".into(),
+            headers: HashMap::from([("content-type".into(), "application/json".into())]),
+            post_data: Some(body.into()),
+            resource_type: "Fetch".into(),
+            resolver,
+        }, &ctx, Some((&page, "frame-1", Some("driver".into()))), &tx, &mut paused);
+
+        let pause = next_fetch_pause(&mut rx);
+        assert_eq!(pause["params"]["request"]["method"], "POST");
+        assert_eq!(pause["params"]["request"]["hasPostData"], json!(true));
+        assert_eq!(pause["params"]["request"]["postData"], json!(body));
+
+        // Oversized multi-byte UTF-8 body is truncated cleanly at <= 65_536 bytes.
+        let mut huge = "x".repeat(obscura_js::ops::MAX_INTERCEPTED_POST_DATA_BYTES - 1);
+        huge.push('é');
+        huge.push_str("overflow");
+        let (resolver, _resolution) = tokio::sync::oneshot::channel();
+        super::emit_intercepted_request(obscura_js::ops::InterceptedRequest {
+            request_id: "fetch-post-2".into(),
+            page_id: page.clone(),
+            url: "https://example.test/graphql".into(),
+            method: "POST".into(),
+            headers: Default::default(),
+            post_data: Some(huge),
+            resource_type: "Fetch".into(),
+            resolver,
+        }, &ctx, Some((&page, "frame-1", Some("driver".into()))), &tx, &mut paused);
+
+        let pause = next_fetch_pause(&mut rx);
+        assert_eq!(pause["params"]["request"]["hasPostData"], json!(true));
+        let emitted = pause["params"]["request"]["postData"].as_str().expect("bounded postData");
+        assert_eq!(emitted.len(), obscura_js::ops::MAX_INTERCEPTED_POST_DATA_BYTES - 1);
+        assert!(emitted.len() <= obscura_js::ops::MAX_INTERCEPTED_POST_DATA_BYTES);
     }
 
     #[test]
@@ -3506,7 +3562,7 @@ mod tests {
             let (resolver, _resolution) = tokio::sync::oneshot::channel();
             let intercepted = obscura_js::ops::InterceptedRequest {
                 request_id: request_id.into(), page_id: page.clone(), url: "http://example.test/".into(),
-                method: "GET".into(), headers: Default::default(), resource_type: "Document".into(), resolver,
+                method: "GET".into(), headers: Default::default(), post_data: None, resource_type: "Document".into(), resolver,
             };
             super::emit_intercepted_request(intercepted, &ctx,
                 Some((&navigating, "frame-nav", Some("driver".into()))), &tx, &mut paused);
@@ -3540,7 +3596,7 @@ mod tests {
         let mut paused = HashMap::new();
         super::emit_intercepted_request(obscura_js::ops::InterceptedRequest {
             request_id: "fetch-guard".into(), page_id: page.clone(), url: "https://example.test/script.js".into(),
-            method: "GET".into(), headers: Default::default(), resource_type: "Script".into(), resolver,
+            method: "GET".into(), headers: Default::default(), post_data: None, resource_type: "Script".into(), resolver,
         }, &ctx, Some((&page, "frame", Some("driver".into()))), &tx, &mut paused);
         let event = next_fetch_pause(&mut rx);
         assert_eq!(event["sessionId"], "guard");
@@ -3577,7 +3633,7 @@ mod tests {
         let mut paused = HashMap::new();
         super::emit_intercepted_request(obscura_js::ops::InterceptedRequest {
             request_id: "fetch-overrides".into(), page_id: page.clone(), url: "https://example.test/original".into(),
-            method: "GET".into(), headers: Default::default(), resource_type: "Fetch".into(), resolver,
+            method: "GET".into(), headers: Default::default(), post_data: None, resource_type: "Fetch".into(), resolver,
         }, &ctx, Some((&page, "frame", Some("driver".into()))), &tx, &mut paused);
         let first = next_fetch_pause(&mut rx);
         assert_eq!(first["sessionId"], "guard");
@@ -3638,7 +3694,7 @@ mod tests {
             let (resolver, mut resolution) = tokio::sync::oneshot::channel();
             super::emit_intercepted_request(obscura_js::ops::InterceptedRequest {
                 request_id: id.into(), page_id: page.clone(), url: url.into(), method: "GET".into(),
-                headers: Default::default(), resource_type: kind.into(), resolver,
+                headers: Default::default(), post_data: None, resource_type: kind.into(), resolver,
             }, &ctx, Some((&page, "frame", Some("driver".into()))), &tx, &mut paused);
             if let Some(expected) = expected {
                 let event = next_fetch_pause(&mut rx);
@@ -5435,7 +5491,7 @@ mod tests {
             intercept_tx.send(InterceptedRequest {
                 page_id: page_id.clone(),
                 request_id: "pending-test".into(), url: format!("http://{address}/pending"),
-                method: "GET".into(), headers: HashMap::new(), resource_type: "Fetch".into(),
+                method: "GET".into(), headers: HashMap::new(), post_data: None, resource_type: "Fetch".into(),
                 resolver: resolution_tx,
             }).unwrap();
             loop {

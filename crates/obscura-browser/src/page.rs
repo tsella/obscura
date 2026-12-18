@@ -2234,6 +2234,7 @@ impl Page {
         let (resolver, resolution) = tokio::sync::oneshot::channel();
         let request = InterceptedRequest {request_id: format!("{}.{}", self.id, self.network_event_counter + 1),
             page_id: self.id.clone(), url: url.to_string(), method: method.into(), headers: request_headers.clone(),
+            post_data: obscura_js::ops::bounded_utf8_post_data(body, obscura_js::ops::MAX_INTERCEPTED_POST_DATA_BYTES),
             resource_type: "Document".into(), resolver};
         if tx.send(request).is_err() { return Ok(None); }
         let response = match resolution.await {
@@ -2301,7 +2302,7 @@ impl Page {
         let (resolver, resolution) = tokio::sync::oneshot::channel();
         let tx = self.intercept_tx.as_ref().ok_or_else(|| ObscuraNetError::Network("net::ERR_ABORTED".into()))?;
         tx.send(InterceptedRequest { request_id: request_id.into(), page_id: self.id.clone(),
-            url: url.to_string(), method: "GET".into(), headers: headers.clone(),
+            url: url.to_string(), method: "GET".into(), headers: headers.clone(), post_data: None,
             resource_type: "Script".into(), resolver })
             .map_err(|_| ObscuraNetError::Network("net::ERR_ABORTED".into()))?;
         let request = ResourceRequest::subresource(ResourceType::Script, initiator);

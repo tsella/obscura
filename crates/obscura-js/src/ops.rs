@@ -66,12 +66,51 @@ pub enum InterceptResolution {
     },
 }
 
+/// Maximum UTF-8 byte length of request `post_data` attached to an
+/// [`InterceptedRequest`] and surfaced via CDP `Fetch.requestPaused`.
+pub const MAX_INTERCEPTED_POST_DATA_BYTES: usize = 65_536;
+
+/// Extract up to `max_bytes` of valid UTF-8 request body text, truncating
+/// cleanly at a UTF-8 character boundary. Returns `None` for empty or
+/// non-UTF-8 (binary) bodies.
+pub fn bounded_utf8_post_data(body: &[u8], max_bytes: usize) -> Option<String> {
+    if body.is_empty() || max_bytes == 0 {
+        return None;
+    }
+    let limit = body.len().min(max_bytes);
+    let prefix = &body[..limit];
+    let text = match std::str::from_utf8(prefix) {
+        Ok(valid) => valid,
+        Err(err) if err.error_len().is_none() && body.len() > limit => {
+            // Cut landed inside a trailing multi-byte char; verify it completes
+            // validly in `body` so binary payloads are still rejected.
+            let boundary = err.valid_up_to();
+            let tail = &body[boundary..body.len().min(boundary + 4)];
+            let tail_starts_valid_char = match std::str::from_utf8(tail) {
+                Ok(valid) => !valid.is_empty(),
+                Err(tail_err) => tail_err.valid_up_to() > 0,
+            };
+            if !tail_starts_valid_char {
+                return None;
+            }
+            std::str::from_utf8(&prefix[..boundary]).ok()?
+        }
+        Err(_) => return None,
+    };
+    if text.is_empty() {
+        None
+    } else {
+        Some(text.to_string())
+    }
+}
+
 pub struct InterceptedRequest {
     pub request_id: String,
     pub page_id: String,
     pub url: String,
     pub method: String,
     pub headers: HashMap<String, String>,
+    pub post_data: Option<String>,
     pub resource_type: String,
     pub resolver: tokio::sync::oneshot::Sender<InterceptResolution>,
 }
@@ -2418,7 +2457,7 @@ impl RenderResourceFetcher {
             let kind = if request.resource_type == ResourceType::Font { "Font" } else { "Image" };
             let (resolver, resolution) = tokio::sync::oneshot::channel();
             if interception.tx.send(InterceptedRequest { request_id: request_id.clone(), page_id: interception.page_id.clone(),
-                url: url.to_string(), method: method.clone(), headers: request_headers,
+                url: url.to_string(), method: method.clone(), headers: request_headers, post_data: None,
                 resource_type: kind.into(), resolver }).is_ok() {
                 event = Some(JsNetworkEvent { request_id, intercepted: true, url: url.to_string(), method: method.clone(),
                     resource_type: kind.into(), status: 0, response_headers: HashMap::new(), body_size: 0,
@@ -5436,6 +5475,7 @@ async fn intercept_redirect_hop(
     next_url: &url::Url,
     current_method: &str,
     current_headers: &HashMap<String, String>,
+    current_body: &[u8],
     resource_type_name: &str,
     origin: &str,
     mode: &str,
@@ -5457,6 +5497,7 @@ async fn intercept_redirect_hop(
         url: next_url.to_string(),
         method: current_method.to_string(),
         headers: current_headers.clone(),
+        post_data: bounded_utf8_post_data(current_body, MAX_INTERCEPTED_POST_DATA_BYTES),
         resource_type: resource_type_name.to_string(),
         resolver: resolve_tx,
     };
@@ -5827,6 +5868,7 @@ async fn fetch_url_inner(
             url: url.clone(),
             method: method.clone(),
             headers: custom_headers.clone(),
+            post_data: bounded_utf8_post_data(&body, MAX_INTERCEPTED_POST_DATA_BYTES),
             resource_type: resource_type_name.to_string(),
             resolver: resolve_tx,
         };
@@ -6332,6 +6374,7 @@ async fn fetch_url_inner(
             &next_url,
             current_method.as_str(),
             &current_headers,
+            &current_body,
             resource_type_name,
             &origin,
             &mode,
@@ -6659,6 +6702,7 @@ async fn stealth_fetch_all(
             &next_url,
             &current_method,
             &current_headers,
+            &current_body,
             resource_type_name,
             &page_origin,
             &mode,
@@ -6807,8 +6851,8 @@ pub(crate) fn glob_match(pattern: &str, url: &str) -> bool {
 mod tests {
     use super::{
         FetchCredentials, LOCAL_STORAGE_ORIGIN_COUNT_LIMIT, LOCAL_STORAGE_ORIGIN_LIMIT,
-        LOCAL_STORAGE_TOTAL_LIMIT, ObscuraState, OriginStorage, PendingFrameMessage,
-        cors_response_allows,
+        LOCAL_STORAGE_TOTAL_LIMIT, MAX_INTERCEPTED_POST_DATA_BYTES, ObscuraState, OriginStorage,
+        PendingFrameMessage, bounded_utf8_post_data, cors_response_allows,
         cors_unsafe_request_header_names,
         glob_match, is_cors_safelisted_content_type, is_cors_safelisted_request_header,
         parse_cors_header_list, preflight_allows_header, preflight_allows_method,
@@ -6847,6 +6891,50 @@ mod tests {
         };
         drop(message);
         assert!(registry.borrow().is_empty());
+    }
+
+    #[test]
+    fn bounded_utf8_post_data_handles_empty_ascii_multibyte_and_binary() {
+        assert_eq!(bounded_utf8_post_data(b"", MAX_INTERCEPTED_POST_DATA_BYTES), None);
+        assert_eq!(bounded_utf8_post_data(b"hello", 0), None);
+        assert_eq!(
+            bounded_utf8_post_data(br#"{"query":"mutation { book }"}"#, MAX_INTERCEPTED_POST_DATA_BYTES).as_deref(),
+            Some(r#"{"query":"mutation { book }"}"#),
+        );
+
+        // Exact 64 KiB ASCII payload is preserved verbatim.
+        let exact = "a".repeat(MAX_INTERCEPTED_POST_DATA_BYTES);
+        assert_eq!(
+            bounded_utf8_post_data(exact.as_bytes(), MAX_INTERCEPTED_POST_DATA_BYTES).as_deref(),
+            Some(exact.as_str()),
+        );
+
+        // 2-byte UTF-8 char straddling the 64 KiB boundary truncates cleanly before it.
+        let mut two_byte = "a".repeat(MAX_INTERCEPTED_POST_DATA_BYTES - 1);
+        two_byte.push('é');
+        two_byte.push('😀');
+        let truncated = bounded_utf8_post_data(two_byte.as_bytes(), MAX_INTERCEPTED_POST_DATA_BYTES)
+            .expect("valid UTF-8 prefix must be returned");
+        assert_eq!(truncated.len(), MAX_INTERCEPTED_POST_DATA_BYTES - 1);
+        assert!(truncated.bytes().all(|b| b == b'a'));
+
+        // 4-byte emoji straddling the 64 KiB boundary truncates cleanly before it.
+        let mut four_byte = "b".repeat(MAX_INTERCEPTED_POST_DATA_BYTES - 2);
+        four_byte.push('😀');
+        four_byte.push('z');
+        let truncated = bounded_utf8_post_data(four_byte.as_bytes(), MAX_INTERCEPTED_POST_DATA_BYTES)
+            .expect("valid UTF-8 prefix must be returned");
+        assert_eq!(truncated.len(), MAX_INTERCEPTED_POST_DATA_BYTES - 2);
+        assert!(truncated.bytes().all(|b| b == b'b'));
+
+        // Binary / invalid UTF-8 payloads (including corrupt straddling bytes) return None.
+        assert_eq!(bounded_utf8_post_data(&[0x00, 0x80, 0xff], MAX_INTERCEPTED_POST_DATA_BYTES), None);
+        let mut corrupt_straddle = vec![b'a'; MAX_INTERCEPTED_POST_DATA_BYTES - 1];
+        corrupt_straddle.extend_from_slice(&[0xc3, 0x00]);
+        assert_eq!(bounded_utf8_post_data(&corrupt_straddle, MAX_INTERCEPTED_POST_DATA_BYTES), None);
+
+        // Cap smaller than a single leading multi-byte char yields None rather than empty Some("").
+        assert_eq!(bounded_utf8_post_data("😀".as_bytes(), 2), None);
     }
 
     // #678: Web Storage lives in Rust, keyed by origin, so these pin the
