@@ -36,7 +36,7 @@ base64 = { workspace = true, optional = true }
 resvg = { version = "0.47", default-features = false, features = ["text", "raster-images"], optional = true }
 usvg = { version = "0.47", default-features = false, optional = true }
 url = { workspace = true, optional = true }
-cssparser = "0.34"
+cssparser = { workspace = true }
 wuff = { version = "0.2.7", optional = true }
 # Same `log` instance usvg emits glyph-fallback warnings through, so tests can
 # install a collector and assert on them.
