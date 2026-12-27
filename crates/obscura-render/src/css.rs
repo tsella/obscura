@@ -4243,140 +4243,190 @@ impl Stylesheet {
         let effective = if !has_own_custom_properties && !registrations_change_parent {
             None
         } else {
-            let mut own: Vec<(String, String)> = Vec::new();
-            let collect_custom_str = |own: &mut Vec<(String, String)>, css: &str| {
-                crate::style::for_each_declaration(css, |decl| {
-                    if let Some((name, val)) = decl.split_once(':') {
-                        let name = name.trim();
-                        if name.starts_with("--") && name.len() > 2 {
-                            own.push((name.to_string(), val.trim().to_string()));
-                        }
-                    }
-                });
-            };
-            let collect_custom_parsed = |own: &mut Vec<(String, String)>, decls: &[ParsedDecl]| {
-                for decl in decls {
+            let mut own: Vec<(&str, &str)> = Vec::new();
+            if shadow_normal_flags.has_custom_properties {
+                for decl in &shadow_scope_declarations.normal {
                     let name = decl.name.as_ref();
                     if name.starts_with("--") && name.len() > 2 {
-                        own.push((name.to_string(), decl.value.to_string()));
+                        own.push((name, decl.value.as_ref()));
                     }
                 }
-            };
-            if shadow_normal_flags.has_custom_properties {
-                collect_custom_parsed(&mut own, &shadow_scope_declarations.normal);
             }
             for &(_, _, i) in &normal_matched {
                 let rule = &self.rules[i];
                 if rule.normal_flags.has_custom_properties {
-                    collect_custom_parsed(&mut own, &rule.normal_decls);
-                }
-            }
-            if inline_normal_flags.has_custom_properties {
-                collect_custom_str(&mut own, &inline_normal);
-            }
-            for &(_, _, i) in &important_matched {
-                let rule = &self.rules[i];
-                if rule.important_flags.has_custom_properties {
-                    collect_custom_parsed(&mut own, &rule.important_decls);
-                }
-            }
-            if inline_important_flags.has_custom_properties {
-                collect_custom_str(&mut own, &inline_important);
-            }
-            if shadow_important_flags.has_custom_properties {
-                collect_custom_parsed(&mut own, &shadow_scope_declarations.important);
-            }
-
-            let mut resolved_props = parent_props.clone();
-            for (name, registration) in &self.registered_custom_properties {
-                if registration.inherits && resolved_props.contains_key(name) {
-                    continue;
-                }
-                if let Some(initial) = &registration.initial_value {
-                    resolved_props.insert(name.clone(), initial.clone());
-                } else {
-                    resolved_props.remove(name);
-                }
-            }
-            let registration_changed_props = registrations_change_parent;
-            let has_own = !own.is_empty();
-            let mut own_names = std::collections::HashSet::new();
-            for (k, v) in own {
-                own_names.insert(k.clone());
-                let registration = self.registered_custom_properties.get(&k);
-                let set_initial = |props: &mut HashMap<String, String>| {
-                    if let Some(initial) =
-                        registration.and_then(|entry| entry.initial_value.as_ref())
-                    {
-                        props.insert(k.clone(), initial.clone());
-                    } else {
-                        props.remove(&k);
-                    }
-                };
-                let inherit = |props: &mut HashMap<String, String>| {
-                    if let Some(inherited) = parent_props.get(&k) {
-                        props.insert(k.clone(), inherited.clone());
-                    } else if let Some(initial) =
-                        registration.and_then(|entry| entry.initial_value.as_ref())
-                    {
-                        props.insert(k.clone(), initial.clone());
-                    } else {
-                        props.remove(&k);
-                    }
-                };
-                match v.trim().to_ascii_lowercase().as_str() {
-                    "initial" => set_initial(&mut resolved_props),
-                    "inherit" => inherit(&mut resolved_props),
-                    "unset" | "revert" | "revert-layer"
-                        if registration.is_some_and(|entry| !entry.inherits) =>
-                    {
-                        set_initial(&mut resolved_props);
-                    }
-                    "unset" | "revert" | "revert-layer" => inherit(&mut resolved_props),
-                    _ => {
-                        let valid = registration.is_none_or(|entry| {
-                            substitute_var_value(&v, &resolved_props, 0)
-                                .is_some_and(|value| registered_value_matches(entry, &value))
-                        });
-                        if valid {
-                            resolved_props.insert(k, v);
-                        } else {
-                            set_initial(&mut resolved_props);
+                    for decl in &rule.normal_decls {
+                        let name = decl.name.as_ref();
+                        if name.starts_with("--") && name.len() > 2 {
+                            own.push((name, decl.value.as_ref()));
                         }
                     }
                 }
             }
-            // Custom properties inherit their computed value, not their original
-            // token stream. Resolve only declarations won on this element against
-            // the complete same-element environment (so forward references work),
-            // then pass those substituted values to descendants. Re-resolving an
-            // inherited `--b:var(--a)` after a child overrides `--a` is observably
-            // wrong: browsers keep the parent's already-computed `--b`.
-            if own_names.iter().any(|name| {
-                resolved_props.get(name).is_some_and(|value| value.contains("var("))
-            }) {
-                let resolution_environment = resolved_props.clone();
-                for name in own_names {
-                    let Some(value) = resolution_environment.get(&name) else {
-                        continue;
-                    };
-                    if let Some(computed) = substitute_var_value(value, &resolution_environment, 0) {
-                        resolved_props.insert(name, computed);
-                    } else if let Some(initial) = self
-                        .registered_custom_properties
-                        .get(&name)
-                        .and_then(|entry| entry.initial_value.clone())
-                    {
-                        resolved_props.insert(name, initial);
-                    } else {
-                        resolved_props.remove(&name);
+            if inline_normal_flags.has_custom_properties {
+                crate::style::for_each_declaration(&inline_normal, |decl| {
+                    if let Some((name, val)) = decl.split_once(':') {
+                        let name = name.trim();
+                        if name.starts_with("--") && name.len() > 2 {
+                            own.push((name, val.trim()));
+                        }
+                    }
+                });
+            }
+            for &(_, _, i) in &important_matched {
+                let rule = &self.rules[i];
+                if rule.important_flags.has_custom_properties {
+                    for decl in &rule.important_decls {
+                        let name = decl.name.as_ref();
+                        if name.starts_with("--") && name.len() > 2 {
+                            own.push((name, decl.value.as_ref()));
+                        }
                     }
                 }
             }
-            if has_own || registration_changed_props {
-                Some(resolved_props)
-            } else {
+            if inline_important_flags.has_custom_properties {
+                crate::style::for_each_declaration(&inline_important, |decl| {
+                    if let Some((name, val)) = decl.split_once(':') {
+                        let name = name.trim();
+                        if name.starts_with("--") && name.len() > 2 {
+                            own.push((name, val.trim()));
+                        }
+                    }
+                });
+            }
+            if shadow_important_flags.has_custom_properties {
+                for decl in &shadow_scope_declarations.important {
+                    let name = decl.name.as_ref();
+                    if name.starts_with("--") && name.len() > 2 {
+                        own.push((name, decl.value.as_ref()));
+                    }
+                }
+            }
+
+            // Fast-path: universal utility rules (e.g. `* { --var-*: 0; }`) match
+            // every element in the DOM with the exact same literal values already
+            // inherited from `parent_props`. Check last-wins values before cloning
+            // a potentially large inherited custom-property map so unchanged
+            // descendants share `Rc::clone(parent_props)` with zero allocations.
+            let noop_relative_to_parent = !registrations_change_parent && {
+                let mut all_unchanged = true;
+                for (idx, &(k, v)) in own.iter().enumerate() {
+                    if own[idx + 1..].iter().any(|&(later_k, _)| later_k == k) {
+                        continue;
+                    }
+                    let v_trimmed = v.trim();
+                    let is_special = v_trimmed.contains("var(")
+                        || v_trimmed.contains("VAR(")
+                        || v_trimmed.eq_ignore_ascii_case("initial")
+                        || v_trimmed.eq_ignore_ascii_case("inherit")
+                        || v_trimmed.eq_ignore_ascii_case("unset")
+                        || v_trimmed.eq_ignore_ascii_case("revert")
+                        || v_trimmed.eq_ignore_ascii_case("revert-layer")
+                        || self.registered_custom_properties.contains_key(k);
+                    if is_special || parent_props.get(k).map(String::as_str) != Some(v_trimmed) {
+                        all_unchanged = false;
+                        break;
+                    }
+                }
+                all_unchanged
+            };
+
+            if noop_relative_to_parent {
                 None
+            } else {
+                let mut resolved_props = parent_props.clone();
+                for (name, registration) in &self.registered_custom_properties {
+                    if registration.inherits && resolved_props.contains_key(name) {
+                        continue;
+                    }
+                    if let Some(initial) = &registration.initial_value {
+                        resolved_props.insert(name.clone(), initial.clone());
+                    } else {
+                        resolved_props.remove(name);
+                    }
+                }
+                let registration_changed_props = registrations_change_parent;
+                let has_own = !own.is_empty();
+                let mut own_names = std::collections::HashSet::new();
+                for (k, v) in own {
+                    let k_owned = k.to_string();
+                    let v_owned = v.to_string();
+                    own_names.insert(k_owned.clone());
+                    let registration = self.registered_custom_properties.get(&k_owned);
+                    let set_initial = |props: &mut HashMap<String, String>| {
+                        if let Some(initial) =
+                            registration.and_then(|entry| entry.initial_value.as_ref())
+                        {
+                            props.insert(k_owned.clone(), initial.clone());
+                        } else {
+                            props.remove(&k_owned);
+                        }
+                    };
+                    let inherit = |props: &mut HashMap<String, String>| {
+                        if let Some(inherited) = parent_props.get(&k_owned) {
+                            props.insert(k_owned.clone(), inherited.clone());
+                        } else if let Some(initial) =
+                            registration.and_then(|entry| entry.initial_value.as_ref())
+                        {
+                            props.insert(k_owned.clone(), initial.clone());
+                        } else {
+                            props.remove(&k_owned);
+                        }
+                    };
+                    match v_owned.trim().to_ascii_lowercase().as_str() {
+                        "initial" => set_initial(&mut resolved_props),
+                        "inherit" => inherit(&mut resolved_props),
+                        "unset" | "revert" | "revert-layer"
+                            if registration.is_some_and(|entry| !entry.inherits) =>
+                        {
+                            set_initial(&mut resolved_props);
+                        }
+                        "unset" | "revert" | "revert-layer" => inherit(&mut resolved_props),
+                        _ => {
+                            let valid = registration.is_none_or(|entry| {
+                                substitute_var_value(&v_owned, &resolved_props, 0)
+                                    .is_some_and(|value| registered_value_matches(entry, &value))
+                            });
+                            if valid {
+                                resolved_props.insert(k_owned, v_owned);
+                            } else {
+                                set_initial(&mut resolved_props);
+                            }
+                        }
+                    }
+                }
+                // Custom properties inherit their computed value, not their original
+                // token stream. Resolve only declarations won on this element against
+                // the complete same-element environment (so forward references work),
+                // then pass those substituted values to descendants. Re-resolving an
+                // inherited `--b:var(--a)` after a child overrides `--a` is observably
+                // wrong: browsers keep the parent's already-computed `--b`.
+                if own_names.iter().any(|name| {
+                    resolved_props.get(name).is_some_and(|value| value.contains("var("))
+                }) {
+                    let resolution_environment = resolved_props.clone();
+                    for name in own_names {
+                        let Some(value) = resolution_environment.get(&name) else {
+                            continue;
+                        };
+                        if let Some(computed) = substitute_var_value(value, &resolution_environment, 0) {
+                            resolved_props.insert(name, computed);
+                        } else if let Some(initial) = self
+                            .registered_custom_properties
+                            .get(&name)
+                            .and_then(|entry| entry.initial_value.clone())
+                        {
+                            resolved_props.insert(name, initial);
+                        } else {
+                            resolved_props.remove(&name);
+                        }
+                    }
+                }
+                if (has_own || registration_changed_props) && resolved_props != *parent_props {
+                    Some(resolved_props)
+                } else {
+                    None
+                }
             }
         };
         let props = effective.as_ref().unwrap_or(parent_props);

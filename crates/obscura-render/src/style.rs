@@ -2935,7 +2935,19 @@ pub fn supports_declaration(name: &str, value: &str) -> bool {
         "outline" => parse_outline_shorthand(value, false).is_some(),
         "outline-style" => outline_style(value).is_some(),
         "outline-offset" => strict_border_length(value).is_some(),
-        "color" | "-webkit-text-fill-color" | "background-color" => parse_color(value).is_some(),
+        "color"
+        | "-webkit-text-fill-color"
+        | "background-color"
+        | "caret-color"
+        | "text-decoration-color"
+        | "accent-color"
+        | "fill"
+        | "stroke" => {
+            let trimmed = value.trim();
+            trimmed.eq_ignore_ascii_case("currentcolor")
+                || trimmed.eq_ignore_ascii_case("transparent")
+                || parse_color(trimmed).is_some()
+        }
         "color-scheme" => {
             let tokens: Vec<&str> = value.split_whitespace().collect();
             !tokens.is_empty()
