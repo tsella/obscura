@@ -534,9 +534,12 @@ fn resolve_loaded_font(
     if let Some(stack) = fam {
         for token in stack.split(',') {
             let name = token.trim().trim_matches(|c| c == '"' || c == '\'').trim();
-            let family = loaded.get(&name.to_ascii_lowercase()).or_else(|| {
-                bundled_family_for_css_token(name)
-                    .and_then(|family| loaded.get(&family.to_ascii_lowercase()))
+            let lower_name = crate::style::ascii_lower_cow(name);
+            let family = loaded.get(lower_name.as_ref()).or_else(|| {
+                bundled_family_for_css_token(name).and_then(|family| {
+                    let lower_family = crate::style::ascii_lower_cow(family);
+                    loaded.get(lower_family.as_ref())
+                })
             });
             if let Some(resolved) = family
                 .and_then(|family| select_loaded_face(family, requested_weight, requested_italic))
@@ -559,25 +562,20 @@ fn select_loaded_face(
     requested_weight: u16,
     requested_italic: bool,
 ) -> Option<ResolvedFont> {
-    let exact_style: Vec<_> = family
+    if family.faces.is_empty() {
+        return None;
+    }
+    let has_exact_style = family
         .faces
         .iter()
-        .filter(|face| face.italic == requested_italic)
-        .collect();
-    let candidates: Vec<_> = if exact_style.is_empty() {
-        family.faces.iter().collect()
-    } else {
-        exact_style
-    };
-    if let Some(face) = candidates
+        .any(|face| face.italic == requested_italic);
+    let matches_style = |face: &&LoadedFace| !has_exact_style || face.italic == requested_italic;
+    if let Some(face) = family
+        .faces
         .iter()
-        .copied()
+        .filter(matches_style)
         .find(|face| (face.min_weight..=face.max_weight).contains(&requested_weight))
     {
-        // The named-family matcher uses fontdb's default weight for this
-        // resource, while a variable face commonly advertises `100 900` in
-        // CSS. Preserve the descriptor-selected file and its database weight;
-        // the authored coordinate enters the canonical axis tuple below.
         return Some(ResolvedFont {
             family: Arc::clone(&face.name),
             font_id: face.font_id,
@@ -585,10 +583,29 @@ fn select_loaded_face(
             synthetic_italic: requested_italic && !face.italic,
         });
     }
-    let available: Vec<_> = candidates.iter().map(|face| face.min_weight).collect();
-    let matched = match_font_weight(requested_weight, &available);
-    candidates
-        .into_iter()
+    let mut stack_weights = [0u16; 16];
+    let mut stack_len = 0usize;
+    let mut overflow_weights = Vec::new();
+    for face in family.faces.iter().filter(matches_style) {
+        if stack_len < stack_weights.len() {
+            stack_weights[stack_len] = face.min_weight;
+            stack_len += 1;
+        } else {
+            if overflow_weights.is_empty() {
+                overflow_weights.extend_from_slice(&stack_weights);
+            }
+            overflow_weights.push(face.min_weight);
+        }
+    }
+    let matched = if overflow_weights.is_empty() {
+        match_font_weight(requested_weight, &stack_weights[..stack_len])
+    } else {
+        match_font_weight(requested_weight, &overflow_weights)
+    };
+    family
+        .faces
+        .iter()
+        .filter(matches_style)
         .find(|face| face.min_weight == matched)
         .map(|face| ResolvedFont {
             family: Arc::clone(&face.name),
@@ -855,6 +872,11 @@ pub struct InlineItem {
     /// omits the final empty run for a trailing newline, while CSS still gives
     /// a break-only or consecutive-break line the parent's used line-height.
     forced_min_height: f32,
+    /// Last `(width.map(f32::to_bits), wrap)` shaped into `buffer` when
+    /// `source_buffer.is_none()` and `float_bands.is_empty()`. Avoids redundant
+    /// `set_size` + `shape_until_scroll` when `finalize` matches the final
+    /// `measure_taffy` probe.
+    last_shaped: Option<(Option<u32>, Wrap)>,
     /// Content-box top-left in viewport coordinates, set by `finalize`.
     origin: (f32, f32),
     /// Ancestor `overflow: hidden` clip, set by `finalize`.
@@ -936,6 +958,7 @@ impl taffy::tree::LeafMeasure<usize> for &mut TextMeasure<'_> {
                 }
             }
             if item.float_bands != bands {
+                item.last_shaped = None;
                 if !bands.is_empty() && item.source_buffer.is_none() {
                     item.source_buffer = Some(item.buffer.clone());
                 }
@@ -1041,7 +1064,7 @@ pub struct TextEngine {
     loaded_families: HashMap<String, LoadedFamily>,
     swash: SwashCache,
     variable_swash: VariableSwashCache,
-    shape_templates: HashMap<String, Vec<ShapeTemplate>>,
+    shape_templates: crate::fxhash::FxHashMap<String, Vec<ShapeTemplate>>,
     shape_template_count: usize,
     #[cfg(test)]
     shape_template_hits: usize,
@@ -1070,7 +1093,7 @@ pub(crate) struct RecycledText {
 // cosmic-text's attributed buffer for each identical run is measurable. Keep
 // only small templates and stop admitting entries once this per-layout cache
 // is full: memory stays bounded even for attacker-controlled page text.
-const SHAPE_TEMPLATE_LIMIT: usize = 64;
+const SHAPE_TEMPLATE_LIMIT: usize = 128;
 const SHAPE_TEMPLATE_TEXT_LIMIT: usize = 256;
 
 struct ShapeTemplate {
@@ -1079,6 +1102,7 @@ struct ShapeTemplate {
     wrap: Wrap,
     attrs: SpanAttrs,
     buffer: Buffer,
+    shaped: bool,
 }
 
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
@@ -1580,9 +1604,13 @@ impl TextEngine {
     }
 
     pub(crate) fn new_with_web_fonts_and_emoji(fonts: &[WebFont], load_emoji: bool) -> Self {
-        let (db, loaded_families) = if fonts.is_empty() {
-            (*base_font_database(load_emoji)).clone()
-        } else if let Some(cached) = cached_web_font_database(fonts, load_emoji) {
+        if fonts.is_empty() {
+            let (db, loaded_families) = (*base_font_database(load_emoji)).clone();
+            let font_system = FontSystem::new_with_locale_and_db("en-US".to_string(), db);
+            return Self::with_font_system(font_system, loaded_families, load_emoji);
+        }
+        let (db, loaded_families) = if let Some(cached) = cached_web_font_database(fonts, load_emoji)
+        {
             cached.database.clone()
         } else {
             let (mut db, mut loaded_families) = (*base_font_database(load_emoji)).clone();
@@ -1621,7 +1649,7 @@ impl TextEngine {
             loaded_families,
             swash: SwashCache::new(),
             variable_swash: VariableSwashCache::new(),
-            shape_templates: HashMap::new(),
+            shape_templates: crate::fxhash::fx_hash_map(),
             shape_template_count: 0,
             #[cfg(test)]
             shape_template_hits: 0,
@@ -2174,13 +2202,25 @@ impl TextEngine {
         let cacheable_template = single_span && text_len <= SHAPE_TEMPLATE_TEXT_LIMIT;
         let template_text = cacheable_template.then(|| spans[0].0.as_str());
         let cached_buffer = template_text.and_then(|text| {
-            self.shape_templates.get(text).and_then(|templates| {
-                templates.iter().find_map(|template| {
-                    (template.font_size_bits == metrics.font_size.to_bits()
+            let font_system = &mut self.font_system;
+            self.shape_templates.get_mut(text).and_then(|templates| {
+                templates.iter_mut().find_map(|template| {
+                    if template.font_size_bits == metrics.font_size.to_bits()
                         && template.line_height_bits == metrics.line_height.to_bits()
                         && template.wrap == layout_wrap
-                        && template.attrs == spans[0].1)
-                        .then(|| template.buffer.clone())
+                        && template.attrs == spans[0].1
+                    {
+                        if !template.shaped {
+                            let tab_width = template.buffer.tab_width();
+                            for line in template.buffer.lines.iter_mut() {
+                                line.shape(font_system, tab_width);
+                            }
+                            template.shaped = true;
+                        }
+                        Some(template.buffer.clone())
+                    } else {
+                        None
+                    }
                 })
             })
         });
@@ -2190,13 +2230,15 @@ impl TextEngine {
             self.shape_template_hits += 1;
         }
         let mut buffer =
-            cached_buffer.unwrap_or_else(|| Buffer::new(&mut self.font_system, metrics));
+            cached_buffer.unwrap_or_else(|| Buffer::new_empty(metrics));
         // Install the used-layout mode now; intrinsic measurement temporarily
         // swaps to `min_content_wrap` below. Keeping those modes separate is
         // what prevents `overflow-wrap: break-word` from shrinking a
         // table/flex min-content contribution while still permitting an
         // emergency break once the actual line width is known.
-        buffer.set_wrap(&mut self.font_system, layout_wrap);
+        if !template_hit {
+            buffer.set_wrap(&mut self.font_system, layout_wrap);
+        }
         // Always Advanced shaping: Basic mis-maps per-span attribute
         // boundaries in the shaping backend (a multi-color run like body text
         // with links ends up coloring the wrong glyphs), and shaping is a
@@ -2249,6 +2291,7 @@ impl TextEngine {
                             wrap: layout_wrap,
                             attrs: spans[0].1.clone(),
                             buffer: buffer.clone(),
+                            shaped: false,
                         });
                     self.shape_template_count += 1;
                 }
@@ -2265,7 +2308,7 @@ impl TextEngine {
                         .position(|existing| **existing == **variations)
                 })
                 .map_or(0, |index| index + 1);
-            let mut marker = Buffer::new(&mut self.font_system, metrics);
+            let mut marker = Buffer::new_empty(metrics);
             marker.set_wrap(&mut self.font_system, Wrap::None);
             let marker_attrs = attrs.to_attrs(variation_index);
             marker.set_rich_text(
@@ -2339,6 +2382,7 @@ impl TextEngine {
             balance_wrap,
             align,
             forced_min_height,
+            last_shaped: None,
             origin: (0.0, 0.0),
             clip: None,
             clip_fills,
@@ -2543,7 +2587,10 @@ impl TextEngine {
         let wrap = item.layout_wrap;
         shape_with_text_indent(font_system, item, Some(content_width), wrap);
         let balanced_width = (item.balance_wrap && item.float_bands.is_empty())
-            .then(|| balance_wrap_width(font_system, &mut item.buffer, content_width))
+            .then(|| {
+                item.last_shaped = None;
+                balance_wrap_width(font_system, &mut item.buffer, content_width)
+            })
             .flatten()
             .unwrap_or(content_width);
         let alignment_inset = (content_width - balanced_width).max(0.0)
@@ -4023,10 +4070,15 @@ fn shape_with_text_indent(
         };
 
     let Some(source) = item.source_buffer.as_ref() else {
+        let clamped = width.map(|value| value.max(0.0));
+        let key = (clamped.map(f32::to_bits), wrap);
+        if item.last_shaped == Some(key) {
+            return;
+        }
         item.buffer.set_wrap(font_system, wrap);
-        item.buffer
-            .set_size(font_system, width.map(|value| value.max(0.0)), None);
+        item.buffer.set_size(font_system, clamped, None);
         item.buffer.shape_until_scroll(font_system, false);
+        item.last_shaped = Some(key);
         return;
     };
     item.buffer = source.clone();
@@ -4224,6 +4276,27 @@ fn is_pure_text_ifc(
         return false;
     }
     let mut has_text = false;
+    let fast_direct = !tree.has_shadow_roots()
+        && tree
+            .with_node(id, |node| {
+                !node
+                    .as_element()
+                    .is_some_and(|e| e.local.as_ref() == "details" || e.local.as_ref() == "slot")
+            })
+            .unwrap_or(false);
+    if fast_direct {
+        let mut child = tree.with_node(id, |n| n.first_child).flatten();
+        if child.is_none() {
+            return false;
+        }
+        while let Some(cid) = child {
+            if !inline_child_ok(tree, cid, styles, &mut has_text) {
+                return false;
+            }
+            child = tree.with_node(cid, |n| n.next_sibling).flatten();
+        }
+        return has_text;
+    }
     let children = crate::dom::rendered_children(tree, id);
     if children.is_empty() {
         return false;

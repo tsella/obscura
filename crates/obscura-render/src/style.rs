@@ -405,19 +405,83 @@ pub fn apply_inline(style: &mut LayoutStyle, css: &str) {
     apply_declarations_with_locked_color_scheme(style, &important);
 }
 
+#[inline]
+pub(crate) fn ascii_lower_cow(s: &str) -> std::borrow::Cow<'_, str> {
+    if !s.bytes().any(|b| b.is_ascii_uppercase()) {
+        std::borrow::Cow::Borrowed(s)
+    } else {
+        std::borrow::Cow::Owned(s.to_ascii_lowercase())
+    }
+}
+
+/// Pre-parsed CSS declaration with trimmed value and pre-lowercased standard
+/// property name (custom properties `--*` preserve exact case per CSS spec).
+#[derive(Clone, Debug)]
+pub(crate) struct ParsedDecl {
+    pub name: Box<str>,
+    pub value: Box<str>,
+    pub has_var: bool,
+}
+
+/// Parse a declaration block once into normal and `!important` declaration
+/// lists. Standard property names are ASCII-lowercased at parse time so
+/// cascade application avoids per-element splitting and lowercasing.
+pub(crate) fn partition_parsed_declarations(css: &str) -> (Box<[ParsedDecl]>, Box<[ParsedDecl]>) {
+    let mut normal = Vec::new();
+    let mut important = Vec::new();
+    for_each_declaration(css, |raw| {
+        let decl = raw.trim();
+        if decl.is_empty() {
+            return;
+        }
+        let Some((raw_name, raw_value)) = decl.split_once(':') else {
+            return;
+        };
+        let raw_name = raw_name.trim();
+        if raw_name.is_empty() {
+            return;
+        }
+        let mut value = raw_value.trim();
+        let mut is_important = false;
+        if let Some(bang) = value.rfind('!') {
+            if value[bang + 1..].trim().eq_ignore_ascii_case("important") {
+                value = value[..bang].trim_end();
+                is_important = true;
+            }
+        }
+        let name: Box<str> = if raw_name.starts_with("--") {
+            raw_name.into()
+        } else {
+            ascii_lower_cow(raw_name).as_ref().into()
+        };
+        let has_var = value.contains("var(");
+        let parsed = ParsedDecl {
+            name,
+            value: value.into(),
+            has_var,
+        };
+        if is_important {
+            important.push(parsed);
+        } else {
+            normal.push(parsed);
+        }
+    });
+    (normal.into_boxed_slice(), important.into_boxed_slice())
+}
+
 /// Split a declaration block into normal and `!important` declarations while
 /// preserving source order inside each priority. The returned declarations
 /// have the priority marker removed, ready for the computed-style pass.
 pub(crate) fn partition_declarations(css: &str) -> (String, String) {
     let mut normal = String::new();
     let mut important = String::new();
-    for raw in split_declarations(css) {
+    for_each_declaration(css, |raw| {
         let decl = raw.trim();
         if decl.is_empty() {
-            continue;
+            return;
         }
         let Some((name, value)) = decl.split_once(':') else {
-            continue;
+            return;
         };
         let mut value = value.trim();
         let mut is_important = false;
@@ -436,7 +500,7 @@ pub(crate) fn partition_declarations(css: &str) -> (String, String) {
         out.push(':');
         out.push_str(value);
         out.push(';');
-    }
+    });
     (normal, important)
 }
 
@@ -450,43 +514,68 @@ pub(crate) fn apply_color_scheme_declarations_from(
     css: &str,
     inherited_scheme: bool,
 ) {
-    for raw in split_declarations(css) {
+    for_each_declaration(css, |raw| {
         let Some((name, value)) = raw.trim().split_once(':') else {
-            continue;
+            return;
         };
         if name.trim().eq_ignore_ascii_case("color-scheme") {
             apply_color_scheme(style, value.trim(), inherited_scheme);
         }
-    }
+    });
+}
+
+pub(crate) fn apply_color_scheme_value(
+    style: &mut LayoutStyle,
+    value: &str,
+    inherited_scheme: bool,
+) {
+    apply_color_scheme(style, value, inherited_scheme);
 }
 
 pub(crate) fn apply_declarations_with_locked_color_scheme(style: &mut LayoutStyle, css: &str) {
-    for raw in split_declarations(css) {
+    for_each_declaration(css, |raw| {
         let decl = raw.trim();
         if decl.is_empty() {
-            continue;
+            return;
         }
         let Some((name, value)) = decl.split_once(':') else {
-            continue;
+            return;
         };
-        let name = name.trim().to_ascii_lowercase();
-        if name != "color-scheme" {
-            apply_value(style, &name, value.trim());
+        let name = ascii_lower_cow(name.trim());
+        if name.as_ref() != "color-scheme" {
+            apply_value(style, name.as_ref(), value.trim());
         }
+    });
+}
+
+#[inline]
+pub(crate) fn apply_value_lowercased(style: &mut LayoutStyle, name: &str, value: &str) {
+    if name != "color-scheme" && !name.starts_with("--") {
+        apply_value(style, name, value);
     }
 }
 
 pub(crate) fn apply_animation_declarations(style: &mut LayoutStyle, css: &str) {
-    for raw in split_declarations(css) {
+    for_each_declaration(css, |raw| {
         let Some((name, value)) = raw.trim().split_once(':') else {
-            continue;
+            return;
         };
-        let name = name.trim().to_ascii_lowercase();
+        let name = ascii_lower_cow(name.trim());
         // display:none determines whether a CSS animation can exist, even
         // when an important declaration overrides the normal display value.
-        if name == "display" || name == "animation" || name.starts_with("animation-") {
-            apply_value(style, &name, value.trim());
+        if name.as_ref() == "display"
+            || name.as_ref() == "animation"
+            || name.as_ref().starts_with("animation-")
+        {
+            apply_value(style, name.as_ref(), value.trim());
         }
+    });
+}
+
+#[inline]
+pub(crate) fn apply_animation_value_lowercased(style: &mut LayoutStyle, name: &str, value: &str) {
+    if name == "display" || name == "animation" || name.starts_with("animation-") {
+        apply_value(style, name, value);
     }
 }
 
@@ -533,35 +622,35 @@ fn apply_color_scheme(style: &mut LayoutStyle, value: &str, inherited_scheme: bo
 /// (`content: "a; b"`) routinely contains a literal semicolon that is not a
 /// declaration separator; splitting on every `;` blindly corrupts the
 /// declaration into two malformed halves and silently drops it.
-pub(crate) fn split_declarations(css: &str) -> Vec<&str> {
-    let mut parts = Vec::new();
+pub(crate) fn for_each_declaration<'a>(css: &'a str, mut f: impl FnMut(&'a str)) {
+    let bytes = css.as_bytes();
     let mut depth = 0i32;
-    let mut in_quote: Option<char> = None;
-    let mut start = 0;
-    for (i, c) in css.char_indices() {
-        if let Some(q) = in_quote {
-            if c == q {
-                in_quote = None;
+    let mut in_quote: u8 = 0;
+    let mut start = 0usize;
+    for (i, &b) in bytes.iter().enumerate() {
+        if in_quote != 0 {
+            if b == in_quote {
+                in_quote = 0;
             }
             continue;
         }
-        match c {
-            '\'' | '"' => in_quote = Some(c),
-            // Track `{...}` too: once @layer bodies are admitted, CSS-nested
-            // rules (`&:hover{a:b}`, nested @media) appear inside declaration
-            // lists. Keeping a nested block as one chunk makes it a single
-            // unparseable declaration that is dropped, rather than leaking its
-            // inner declarations into the parent rule at the first `;`.
-            '(' | '{' => depth += 1,
-            ')' | '}' => depth = (depth - 1).max(0),
-            ';' if depth == 0 => {
-                parts.push(&css[start..i]);
+        match b {
+            b'\'' | b'"' => in_quote = b,
+            b'(' | b'{' => depth += 1,
+            b')' | b'}' => depth = (depth - 1).max(0),
+            b';' if depth == 0 => {
+                f(&css[start..i]);
                 start = i + 1;
             }
             _ => {}
         }
     }
-    parts.push(&css[start..]);
+    f(&css[start..]);
+}
+
+pub(crate) fn split_declarations(css: &str) -> Vec<&str> {
+    let mut parts = Vec::new();
+    for_each_declaration(css, |part| parts.push(part));
     parts
 }
 
@@ -989,7 +1078,7 @@ fn canonical_display(value: &str) -> &str {
 fn apply_value(style: &mut LayoutStyle, name: &str, value: &str) {
     match name {
         "direction" => {
-            match value.trim().to_ascii_lowercase().as_str() {
+            match ascii_lower_cow(value.trim()).as_ref() {
                 "ltr" | "initial" | "revert" | "revert-layer" => {
                     style.direction = Some(taffy::Direction::Ltr);
                 }
@@ -1000,8 +1089,8 @@ fn apply_value(style: &mut LayoutStyle, name: &str, value: &str) {
             resolve_logical_borders(style);
         }
         "display" => {
-            let lower = value.trim().to_ascii_lowercase();
-            let value = canonical_display(&lower);
+            let lower = ascii_lower_cow(value.trim());
+            let value = canonical_display(lower.as_ref());
             if matches!(
                 value,
                 "math"
@@ -1364,16 +1453,18 @@ fn apply_value(style: &mut LayoutStyle, name: &str, value: &str) {
             // can parse leaves an earlier color/image painting underneath it.
             // An empty value is invalid (for example an unresolved `var()`),
             // so leave the prior cascade winner untouched in that case.
-            if value.trim().ends_with(')') && modern_color(&value.trim().to_ascii_lowercase())
-                && is_complete_color_token(value) && parse_color_for_scheme(value, style.color_scheme_dark).is_none()
+            let trimmed = value.trim();
+            if trimmed.ends_with(')') && modern_color(&trimmed.to_ascii_lowercase())
+                && is_complete_color_token(trimmed) && parse_color_for_scheme(trimmed, style.color_scheme_dark).is_none()
             {
                 return;
             }
-            if !value.trim().is_empty() && set_background_gradients(style, value) {
+            if !trimmed.is_empty() && set_background_gradients(style, value) {
                 style.background_color = None;
                 #[cfg(feature = "paint")]
                 if let Some(syntax) = style.color_syntax.as_mut() {
                     syntax.background = None;
+                    syntax.positions = None;
                 }
                 if style.background_gradient_layers.is_empty() {
                     set_style_color(style, value, true);
@@ -1395,16 +1486,13 @@ fn apply_value(style: &mut LayoutStyle, name: &str, value: &str) {
                 }
                 style.background_image = parse_url(value);
                 style.background_size = None;
-                style.background_size_expression = background_size_expression(value);
-                style.background_size_fit = parse_background_size_fit(value);
                 style.background_position = crate::BackgroundPosition::default();
-                #[cfg(feature = "paint")]
-                if let Some(syntax) = style.color_syntax.as_mut() {
-                    syntax.positions = None;
-                }
                 (style.background_repeat, style.background_tile_fit) = background_repetition(value);
                 style.background_origin = crate::BackgroundOrigin::default();
                 style.background_clip = crate::BackgroundClip::default();
+                style.background_clip_text = false;
+                style.background_size_expression = background_size_expression(value);
+                style.background_size_fit = parse_background_size_fit(value);
                 if let Some((origin, clip)) = parse_background_box_shorthand(value) {
                     style.background_origin = origin;
                     style.background_clip = clip;
@@ -1487,8 +1575,8 @@ fn apply_value(style: &mut LayoutStyle, name: &str, value: &str) {
         "word-spacing" => apply_word_spacing(style, value),
         "font" => apply_font_shorthand(style, value),
         "font-weight" => {
-            let lower = value.trim().to_ascii_lowercase();
-            match lower.as_str() {
+            let lower = ascii_lower_cow(value.trim());
+            match lower.as_ref() {
                 // font-weight is inherited. Preserve the inherited marker
                 // until the DOM's top-down computed-style pass can see the
                 // parent's numeric weight. `unset` has the same behavior for
@@ -1506,7 +1594,7 @@ fn apply_value(style: &mut LayoutStyle, name: &str, value: &str) {
                 // the revert forms mean inherit or initial.
                 "revert" | "revert-layer" => {}
                 _ => {
-                    if let Some(weight) = specified_font_weight(&lower) {
+                    if let Some(weight) = specified_font_weight(lower.as_ref()) {
                         style.font_weight = Some(weight);
                     }
                 }
@@ -1599,7 +1687,7 @@ fn apply_value(style: &mut LayoutStyle, name: &str, value: &str) {
             }
         }
         "justify-content" => {
-            let value = match value.trim().to_ascii_lowercase().as_str() {
+            let value = match ascii_lower_cow(value.trim()).as_ref() {
                 "left" => Some(taffy::JustifyContent::START),
                 "right" => Some(taffy::JustifyContent::END),
                 _ => content_alignment_value(value),
@@ -5523,6 +5611,40 @@ fn set_style_color(style: &mut LayoutStyle, value: &str, background: bool) {
     let _ = computed;
 }
 
+fn parse_hex_color(raw: &str) -> Option<[u8; 4]> {
+    let bytes = raw.strip_prefix('#')?.as_bytes();
+    let hex = |b: u8| -> Option<u8> {
+        match b {
+            b'0'..=b'9' => Some(b - b'0'),
+            b'a'..=b'f' => Some(b - b'a' + 10),
+            b'A'..=b'F' => Some(b - b'A' + 10),
+            _ => None,
+        }
+    };
+    let pair = |hi: u8, lo: u8| -> Option<u8> { Some((hex(hi)? << 4) | hex(lo)?) };
+    let dup = |b: u8| -> Option<u8> {
+        let n = hex(b)?;
+        Some((n << 4) | n)
+    };
+    match bytes.len() {
+        3 => Some([dup(bytes[0])?, dup(bytes[1])?, dup(bytes[2])?, 255]),
+        4 => Some([dup(bytes[0])?, dup(bytes[1])?, dup(bytes[2])?, dup(bytes[3])?]),
+        6 => Some([
+            pair(bytes[0], bytes[1])?,
+            pair(bytes[2], bytes[3])?,
+            pair(bytes[4], bytes[5])?,
+            255,
+        ]),
+        8 => Some([
+            pair(bytes[0], bytes[1])?,
+            pair(bytes[2], bytes[3])?,
+            pair(bytes[4], bytes[5])?,
+            pair(bytes[6], bytes[7])?,
+        ]),
+        _ => None,
+    }
+}
+
 fn parse_color_for_scheme(value: &str, dark_scheme: bool) -> Option<[u8; 4]> {
     resolve_color(value, dark_scheme).0
 }
@@ -5534,12 +5656,16 @@ fn modern_color(lower: &str) -> bool {
 
 fn resolve_color(value: &str, dark_scheme: bool) -> (Option<[u8; 4]>, Option<mix::Computed>) {
     let raw = value.trim();
-    let lower = raw.to_ascii_lowercase();
-    if modern_color(&lower) {
-        let computed = mix::Computed::parse(&lower, dark_scheme);
+    if raw.starts_with('#') {
+        let first = raw.split_whitespace().next();
+        return (first.and_then(parse_hex_color), None);
+    }
+    let lower = ascii_lower_cow(raw);
+    if modern_color(lower.as_ref()) {
+        let computed = mix::Computed::parse(lower.as_ref(), dark_scheme);
         return (computed.map(mix::Computed::rgba), computed);
     }
-    (legacy_color(raw, &lower, dark_scheme), None)
+    (legacy_color(raw, lower.as_ref(), dark_scheme), None)
 }
 
 fn legacy_color(value: &str, lower_full: &str, dark_scheme: bool) -> Option<[u8; 4]> {
@@ -5645,7 +5771,12 @@ fn legacy_color(value: &str, lower_full: &str, dark_scheme: bool) -> Option<[u8;
         }
         return None;
     }
-    let v = value.split_whitespace().next()?.to_ascii_lowercase();
+    let first = value.split_whitespace().next()?;
+    if first.starts_with('#') {
+        return parse_hex_color(first);
+    }
+    let v = ascii_lower_cow(first);
+    let v = v.as_ref();
     if let Some(h) = v.strip_prefix('#') {
         let (r, g, b, a) = match h.len() {
             3 => (
@@ -5676,7 +5807,7 @@ fn legacy_color(value: &str, lower_full: &str, dark_scheme: bool) -> Option<[u8;
         };
         return Some([r, g, b, a]);
     }
-    match v.as_str() {
+    match v {
         "white" => Some([255, 255, 255, 255]),
         "black" => Some([0, 0, 0, 255]),
         "gray" | "grey" => Some([128, 128, 128, 255]),
@@ -6305,9 +6436,13 @@ struct BorderShorthand {
 }
 
 fn parse_border_shorthand(value: &str, dark_scheme: bool) -> Option<BorderShorthand> {
-    let lower = value.trim().to_ascii_lowercase();
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let lower = ascii_lower_cow(trimmed);
     if matches!(
-        lower.as_str(),
+        lower.as_ref(),
         "initial" | "unset" | "revert" | "revert-layer"
     ) {
         return Some(BorderShorthand {
@@ -6316,33 +6451,40 @@ fn parse_border_shorthand(value: &str, dark_scheme: bool) -> Option<BorderShorth
             color: None,
         });
     }
-    if value.trim().is_empty() || lower == "inherit" {
+    if lower.as_ref() == "inherit" {
         return None;
     }
     let mut width = None;
     let mut style = None;
     let mut color = None;
     let mut saw_color = false;
-    for token in split_ws_paren(value) {
+    let mut valid = true;
+    for_each_ws_paren(trimmed, |token| {
+        if !valid {
+            return;
+        }
         if width.is_none() {
             if let Some(parsed) = border_width(token) {
                 width = Some(parsed);
-                continue;
+                return;
             }
         }
         if style.is_none() {
             if let Some(parsed) = border_style(token) {
                 style = Some(parsed);
-                continue;
+                return;
             }
         }
         if !saw_color {
             if let Some(parsed) = border_color(token, dark_scheme) {
                 color = parsed;
                 saw_color = true;
-                continue;
+                return;
             }
         }
+        valid = false;
+    });
+    if !valid {
         return None;
     }
     Some(BorderShorthand {
@@ -6590,6 +6732,34 @@ fn radius_value(value: &str) -> Option<crate::RadiusValue> {
 }
 
 fn parsed_border_radii(value: &str) -> Option<crate::BorderRadii> {
+    let trimmed = value.trim();
+    if !trimmed.contains('/') {
+        let mut vals = [crate::RadiusValue::pixels(0.0); 4];
+        let mut count = 0usize;
+        let mut valid = true;
+        for_each_ws_paren(trimmed, |token| {
+            if !valid || count >= 4 {
+                valid = false;
+                return;
+            }
+            if let Some(r) = radius_value(token) {
+                vals[count] = r;
+                count += 1;
+            } else {
+                valid = false;
+            }
+        });
+        if !valid || count == 0 {
+            return None;
+        }
+        let horizontal = crate::border::expand_sides(&vals[..count])?;
+        return Some(crate::BorderRadii {
+            top_left: crate::CornerRadius::circular(horizontal.top),
+            top_right: crate::CornerRadius::circular(horizontal.right),
+            bottom_right: crate::CornerRadius::circular(horizontal.bottom),
+            bottom_left: crate::CornerRadius::circular(horizontal.left),
+        });
+    }
     let axes = split_top_level(value, '/');
     if axes.is_empty() || axes.len() > 2 {
         return None;
@@ -8276,14 +8446,26 @@ fn set_padding_px(padding: &mut Edges, idx: usize, px: f32) {
 }
 
 /// `padding: <t> <r>? <b>? <l>?`, percentage-aware per side.
+fn split_ws_paren_4(value: &str) -> ([&str; 4], usize) {
+    let mut toks = [""; 4];
+    let mut n = 0usize;
+    for_each_ws_paren(value, |tok| {
+        if n < 4 {
+            toks[n] = tok;
+            n += 1;
+        }
+    });
+    (toks, n)
+}
+
 fn apply_padding_shorthand(style: &mut LayoutStyle, value: &str) {
-    let toks = split_ws_paren(value);
-    let (t, r, b, l) = match toks.as_slice() {
-        [a] => (*a, *a, *a, *a),
-        [v, h] => (*v, *h, *v, *h),
-        [t, h, b] => (*t, *h, *b, *h),
-        [t, r, b, l, ..] => (*t, *r, *b, *l),
-        [] => return,
+    let (toks, n) = split_ws_paren_4(value);
+    let (t, r, b, l) = match n {
+        1 => (toks[0], toks[0], toks[0], toks[0]),
+        2 => (toks[0], toks[1], toks[0], toks[1]),
+        3 => (toks[0], toks[1], toks[2], toks[1]),
+        4 => (toks[0], toks[1], toks[2], toks[3]),
+        _ => return,
     };
     set_padding_side(style, 0, t);
     set_padding_side(style, 1, r);
@@ -8307,13 +8489,13 @@ fn percent_fraction(tok: &str) -> Option<f32> {
 /// `margin: <t> <r>? <b>? <l>?` with per-side `auto` (so `margin: 0 auto`
 /// centers).
 fn apply_margin_shorthand(style: &mut LayoutStyle, value: &str) {
-    let toks = split_ws_paren(value);
-    let (t, r, b, l) = match toks.as_slice() {
-        [a] => (*a, *a, *a, *a),
-        [v, h] => (*v, *h, *v, *h),
-        [t, h, b] => (*t, *h, *b, *h),
-        [t, r, b, l, ..] => (*t, *r, *b, *l),
-        [] => return,
+    let (toks, n) = split_ws_paren_4(value);
+    let (t, r, b, l) = match n {
+        1 => (toks[0], toks[0], toks[0], toks[0]),
+        2 => (toks[0], toks[1], toks[0], toks[1]),
+        3 => (toks[0], toks[1], toks[2], toks[1]),
+        4 => (toks[0], toks[1], toks[2], toks[3]),
+        _ => return,
     };
     set_margin_side(style, 0, t);
     set_margin_side(style, 1, r);
@@ -9265,14 +9447,13 @@ fn parse_box_shadow(
 /// Split on ASCII whitespace at paren depth 0, so a functional color like
 /// `rgba(0, 0, 0, .15)` (whose internal spaces are not token separators) stays
 /// one token.
-fn split_ws_paren(s: &str) -> Vec<&str> {
-    let mut out = Vec::new();
+fn for_each_ws_paren<'a>(s: &'a str, mut f: impl FnMut(&'a str)) {
     let mut depth = 0i32;
     let mut start: Option<usize> = None;
     for (i, c) in s.char_indices() {
         if c.is_whitespace() && depth == 0 {
             if let Some(st) = start.take() {
-                out.push(&s[st..i]);
+                f(&s[st..i]);
             }
             continue;
         }
@@ -9286,8 +9467,13 @@ fn split_ws_paren(s: &str) -> Vec<&str> {
         }
     }
     if let Some(st) = start {
-        out.push(&s[st..]);
+        f(&s[st..]);
     }
+}
+
+fn split_ws_paren(s: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    for_each_ws_paren(s, |tok| out.push(tok));
     out
 }
 

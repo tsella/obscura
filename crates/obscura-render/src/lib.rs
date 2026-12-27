@@ -50,6 +50,8 @@ pub fn direct_network_disabled() -> bool {
         || env_var_is_non_empty("https_proxy")
 }
 
+pub(crate) mod fxhash;
+
 pub mod css;
 pub use css::{CssMediaType, Stylesheet, StylesheetCache};
 

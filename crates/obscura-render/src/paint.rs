@@ -4234,13 +4234,7 @@ fn prepare_dom_with_dynamic_fonts_and_stylesheet_cache_internal(
         svg_font_database()
     };
     let derived = laid.derived_layout_state(tree, viewport);
-    let root_font_size = tree
-        .query_selector("html")
-        .ok()
-        .flatten()
-        .and_then(|root| laid.styles.get(&root))
-        .and_then(|style| style.font_size)
-        .unwrap_or(16.0);
+    let root_font_size = find_html_root_font_size(tree, &laid.styles);
     Some(PreparedRender {
         viewport,
         animation_sample,
@@ -4864,6 +4858,103 @@ fn opacity_box_bounds(
 /// the parent surface's coordinates. Keeping this tight both preserves source
 /// pixels that begin outside the viewport and avoids a viewport-sized surface
 /// for every transformed icon or badge.
+fn find_html_root_font_size(
+    tree: &DomTree,
+    styles: &HashMap<obscura_dom::tree::NodeId, crate::LayoutStyle>,
+) -> f32 {
+    let mut child = tree.with_node(tree.document(), |n| n.first_child).flatten();
+    while let Some(id) = child {
+        let (is_html, next) = tree
+            .with_node(id, |n| {
+                (
+                    n.as_element()
+                        .is_some_and(|e| e.local.as_ref().eq_ignore_ascii_case("html")),
+                    n.next_sibling,
+                )
+            })
+            .unwrap_or((false, None));
+        if is_html {
+            return styles
+                .get(&id)
+                .and_then(|style| style.font_size)
+                .unwrap_or(16.0);
+        }
+        child = next;
+    }
+    16.0
+}
+
+/// Conservative screen-space ink bounding box for an `opacity < 1.0` subtree.
+/// Returns `Ok(None)` when the subtree has no paintable geometry, `Ok(Some(r))`
+/// for a tight crop box, or `Err(())` when a descendant carries an authored
+/// transform or generated box whose bounds should fall back to the full target.
+fn opacity_subtree_screen_bounds(
+    tree: &DomTree,
+    laid: &crate::DomLayout,
+    scroll_state: &ScrollPaintState<'_>,
+    root: obscura_dom::tree::NodeId,
+) -> Result<Option<crate::Rect>, ()> {
+    let mut bounds: Option<crate::Rect> = None;
+    let mut has_descendants = false;
+    let descendants = crate::dom::rendered_descendants(tree, root);
+    if !laid.generated_boxes.is_empty() {
+        for g in &laid.generated_boxes {
+            if g.host == root || descendants.contains(&g.host) {
+                return Err(());
+            }
+        }
+    }
+    for id in std::iter::once(root).chain(descendants.into_iter()) {
+        if id != root {
+            has_descendants = true;
+        }
+        if let Some(style) = laid.styles.get(&id) {
+            if has_authored_transform(style) {
+                return Err(());
+            }
+        }
+        let Some(rect) = laid.rects.get(&id) else {
+            continue;
+        };
+        let (x, y) = scroll_state.translation_for(laid, id);
+        let mut visual = crate::Rect {
+            x: rect.x + x,
+            y: rect.y + y,
+            width: rect.width,
+            height: rect.height,
+        };
+        if let Some(style) = laid.styles.get(&id) {
+            visual = non_text_ink_bounds(&visual, style);
+            // Expand conservatively for glyph overhangs / markers matching the
+            // box-loop text guard (`font_size * 4 + 4`).
+            let text_guard = style.font_size.unwrap_or(16.0) * 4.0 + 4.0;
+            visual = crate::Rect {
+                x: visual.x - text_guard,
+                y: visual.y - text_guard,
+                width: visual.width + 2.0 * text_guard,
+                height: visual.height + 2.0 * text_guard,
+            };
+        }
+        if let Some(frags) = laid.inline_fragments.get(&id) {
+            for f in frags {
+                let shifted = crate::Rect {
+                    x: f.x + x,
+                    y: f.y + y,
+                    width: f.width,
+                    height: f.height,
+                };
+                visual = visual.union(&shifted);
+            }
+        }
+        bounds = Some(match bounds {
+            Some(current) => current.union(&visual),
+            None => visual,
+        });
+    }
+    let _ = has_descendants;
+    Ok(bounds)
+}
+
 fn transform_subtree_source_bounds(
     tree: &DomTree,
     laid: &crate::DomLayout,
@@ -5115,13 +5206,7 @@ fn paint_laid_dom_scrolled(
             surface_offset,
         ),
     };
-    let root_font_size = tree
-        .query_selector("html")
-        .ok()
-        .flatten()
-        .and_then(|root| laid.styles.get(&root))
-        .and_then(|style| style.font_size)
-        .unwrap_or(16.0);
+    let root_font_size = find_html_root_font_size(tree, &laid.styles);
     if paint_root.is_none() {
         if let Some(canvas) = canvas_background {
             let root_visible = laid
@@ -5160,13 +5245,11 @@ fn paint_laid_dom_scrolled(
     // their painting is owned by that raster, so they are skipped in both the
     // box/text loop below and the inline-formatting loop after it (an svg
     // `<text>` element must not also paint its glyphs on top of the raster).
-    let mut svg_subtree_skip: std::collections::HashSet<obscura_dom::tree::NodeId> =
-        std::collections::HashSet::new();
+    let mut svg_subtree_skip = crate::fxhash::fx_hash_set();
     // Text is painted in a second pass, after the box-order loop. Remember
     // every subtree already painted into an opacity layer so its shaped text
     // is not drawn a second time at full opacity in the outer pass.
-    let mut opacity_subtree_skip: std::collections::HashSet<obscura_dom::tree::NodeId> =
-        std::collections::HashSet::new();
+    let mut opacity_subtree_skip = crate::fxhash::fx_hash_set();
     // External sprite symbols, keyed by "url#id", extracted from a fetched
     // sprite file so a `<use href="url#id">` resolves. One sprite backs many
     // icons (a whole logo/icon band), so cache the parsed symbol across every
@@ -5209,8 +5292,7 @@ fn paint_laid_dom_scrolled(
     let mut pos_layers = Vec::new();
     let mut float_layers = Vec::new();
     let mut normal = Vec::new();
-    let mut consumed: std::collections::HashSet<obscura_dom::tree::NodeId> =
-        std::collections::HashSet::new();
+    let mut consumed = crate::fxhash::fx_hash_set();
     let mut paint_nodes = paint_root.into_iter().collect::<Vec<_>>();
     paint_nodes.extend(crate::dom::rendered_descendants(
         tree,
@@ -23318,5 +23400,31 @@ mod tests {
                 "{id} glyph coverage diverged from shaped inline span: {font_px} vs {ref_with}"
             );
         }
+    }
+
+    #[test]
+    fn opacity_layer_crops_visible_and_skips_offscreen_subtrees() {
+        let html = r#"<!doctype html>
+            <style>
+              html, body { margin: 0; background: #ffffff; }
+              #vis { position: absolute; left: 20px; top: 30px; width: 40px; height: 40px; background: #000000; opacity: 0.5; }
+              #off { position: absolute; left: 20px; top: 2000px; width: 80px; height: 80px; background: #ff0000; opacity: 0.5; }
+            </style>
+            <div id="vis"></div>
+            <div id="off"></div>"#;
+        let tree = obscura_dom::parse_html(html);
+        let pixmap = paint_dom(&tree, (200.0, 200.0), None).expect("pixmap");
+        let px = |x: u32, y: u32| {
+            let p = pixmap.pixel(x, y).unwrap();
+            (p.red(), p.green(), p.blue(), p.alpha())
+        };
+        // Inside the visible opacity: 0.5 black box over white -> mid grey (~127-128).
+        let (r, g, b, a) = px(35, 45);
+        assert_eq!(a, 255);
+        assert!((120..=136).contains(&r), "expected blended grey, got ({r},{g},{b})");
+        assert_eq!((r, g, b), (r, r, r));
+        // Outside the box -> untouched white background.
+        assert_eq!(px(5, 5), (255, 255, 255, 255));
+        assert_eq!(px(100, 100), (255, 255, 255, 255));
     }
 }

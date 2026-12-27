@@ -13,7 +13,15 @@ use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use crate::fxhash::{fx_hash_map, FxHashMap};
+use crate::style::ParsedDecl;
 use crate::LayoutStyle;
+
+#[derive(Clone, Copy)]
+enum ClassList<'a> {
+    Slice(&'a [String]),
+    Attr(Option<&'a str>),
+}
 
 fn selector_bucket_key(value: &str, quirks: bool) -> Cow<'_, str> {
     if quirks && value.bytes().any(|byte| byte.is_ascii_uppercase()) {
@@ -258,11 +266,11 @@ impl RelationalInvalidation {
 #[derive(Clone, Debug, Default)]
 pub struct InvalidationMap {
     quirks: bool,
-    ids: HashMap<String, Vec<InvalidationDependency>>,
-    classes: HashMap<String, Vec<InvalidationDependency>>,
-    attributes: HashMap<String, Vec<InvalidationDependency>>,
-    local_names: HashMap<String, Vec<InvalidationDependency>>,
-    states: HashMap<String, Vec<InvalidationDependency>>,
+    ids: FxHashMap<String, Vec<InvalidationDependency>>,
+    classes: FxHashMap<String, Vec<InvalidationDependency>>,
+    attributes: FxHashMap<String, Vec<InvalidationDependency>>,
+    local_names: FxHashMap<String, Vec<InvalidationDependency>>,
+    states: FxHashMap<String, Vec<InvalidationDependency>>,
     conservative_rule_orders: Vec<usize>,
     relational_rule_orders: Vec<usize>,
     unkeyed_relational_rule_orders: Vec<usize>,
@@ -408,7 +416,7 @@ impl InvalidationMap {
     }
 
     fn push(
-        map: &mut HashMap<String, Vec<InvalidationDependency>>,
+        map: &mut FxHashMap<String, Vec<InvalidationDependency>>,
         key: String,
         rule_order: usize,
         reaches: InvalidationReaches,
@@ -1670,11 +1678,14 @@ struct ParsedRule {
 struct Rule {
     sel: CompiledSelector,
     specificity: u32,
-    normal_decls: String,
-    important_decls: String,
+    normal_decls: Box<[ParsedDecl]>,
+    important_decls: Box<[ParsedDecl]>,
     normal_flags: DeclarationStreamFlags,
     important_flags: DeclarationStreamFlags,
     candidate_slot: u32,
+    /// True when the selector is a bare `*` universal selector that matches
+    /// every element unconditionally without running selector matching.
+    always_matches: bool,
     /// Source order, for breaking specificity ties (later wins).
     order: usize,
     container_condition_id: ContainerConditionId,
@@ -1683,8 +1694,8 @@ struct Rule {
 
 #[derive(Default)]
 struct ShadowScopeDeclarations {
-    normal: String,
-    important: String,
+    normal: Vec<ParsedDecl>,
+    important: Vec<ParsedDecl>,
 }
 
 pub(crate) struct ShadowSlottedScope<'a> {
@@ -1692,14 +1703,86 @@ pub(crate) struct ShadowSlottedScope<'a> {
     pub host: NodeId,
 }
 
-fn append_declaration_stream(target: &mut String, declarations: &str) {
-    if declarations.trim().is_empty() {
-        return;
+fn parsed_declaration_flags(decls: &[ParsedDecl]) -> DeclarationStreamFlags {
+    let mut flags = DeclarationStreamFlags::default();
+    for decl in decls {
+        let name = decl.name.as_ref();
+        flags.has_custom_properties |= name.starts_with("--") && name.len() > 2;
+        flags.has_var |= decl.has_var;
+        if name == "color-scheme" {
+            flags.has_color_scheme = true;
+        }
+        if name == "animation" || name.starts_with("animation-") {
+            flags.has_animation = true;
+        }
+        if name == "transform" || name == "all" {
+            flags.has_transform = true;
+        }
+        if name == "opacity" || name == "all" {
+            flags.has_opacity = true;
+        }
     }
-    if !target.is_empty() && !target.ends_with(';') {
-        target.push(';');
+    flags
+}
+
+fn apply_parsed_color_scheme(
+    style: &mut LayoutStyle,
+    decls: &[ParsedDecl],
+    props: &HashMap<String, String>,
+    inherited_scheme: bool,
+) {
+    for decl in decls {
+        if decl.name.as_ref() != "color-scheme" {
+            continue;
+        }
+        if decl.has_var {
+            if let Some(value) = substitute_var_value(&decl.value, props, 0) {
+                crate::style::apply_color_scheme_value(style, value.trim(), inherited_scheme);
+            }
+        } else {
+            crate::style::apply_color_scheme_value(style, &decl.value, inherited_scheme);
+        }
     }
-    target.push_str(declarations);
+}
+
+fn apply_parsed_declarations(
+    style: &mut LayoutStyle,
+    decls: &[ParsedDecl],
+    props: &HashMap<String, String>,
+) {
+    for decl in decls {
+        let name = decl.name.as_ref();
+        if name == "color-scheme" || name.starts_with("--") {
+            continue;
+        }
+        if decl.has_var {
+            if let Some(value) = substitute_var_value(&decl.value, props, 0) {
+                crate::style::apply_value_lowercased(style, name, value.trim());
+            }
+        } else {
+            crate::style::apply_value_lowercased(style, name, &decl.value);
+        }
+    }
+}
+
+fn apply_parsed_animation_declarations(
+    style: &mut LayoutStyle,
+    decls: &[ParsedDecl],
+    props: &HashMap<String, String>,
+) {
+    for decl in decls {
+        let name = decl.name.as_ref();
+        if name != "display" && name != "animation" && !name.starts_with("animation-") {
+            continue;
+        }
+        if decl.has_var {
+            if let Some(value) = substitute_var_value(&decl.value, props, 0) {
+                crate::style::apply_animation_value_lowercased(style, name, value.trim());
+            }
+        } else {
+            crate::style::apply_animation_value_lowercased(style, name, &decl.value);
+        }
+    }
 }
 
 const NO_CANDIDATE_SLOT: u32 = u32::MAX;
@@ -1772,10 +1855,10 @@ struct PseudoRuleMap {
     quirks: bool,
     rules: Vec<PseudoRule>,
     by_root: Vec<usize>,
-    by_id: HashMap<String, Vec<usize>>,
-    by_class: HashMap<String, Vec<usize>>,
-    by_attribute: HashMap<String, Vec<usize>>,
-    by_local: HashMap<String, Vec<usize>>,
+    by_id: FxHashMap<String, Vec<usize>>,
+    by_class: FxHashMap<String, Vec<usize>>,
+    by_attribute: FxHashMap<String, Vec<usize>>,
+    by_local: FxHashMap<String, Vec<usize>>,
     universal: Vec<usize>,
     candidate_slot_count: usize,
 }
@@ -2241,7 +2324,7 @@ struct StyleQueryContainer {
 struct StyleQueryValues<'a> {
     props: &'a HashMap<String, String>,
     parent_props: Option<&'a HashMap<String, String>>,
-    registrations: &'a HashMap<String, RegisteredCustomProperty>,
+    registrations: &'a FxHashMap<String, RegisteredCustomProperty>,
 }
 
 pub(crate) struct ContainerQueryEvaluator<'a> {
@@ -2631,18 +2714,18 @@ pub struct Stylesheet {
     /// this stylesheet's host supplied as the selector tree scope.
     slotted_rules: Vec<usize>,
     invalidation_map: InvalidationMap,
-    registered_custom_properties: HashMap<String, RegisteredCustomProperty>,
+    registered_custom_properties: FxHashMap<String, RegisteredCustomProperty>,
     /// Index zero is the unconditional sentinel.
     container_conditions: Vec<ContainerConditionNode>,
     /// Every offset from each `@keyframes` rule. The opacity sampler resolves
     /// property-specific segments at the stylesheet's explicit sample time.
-    keyframes: HashMap<String, Keyframes>,
+    keyframes: FxHashMap<String, Keyframes>,
     animation_sample_time: crate::AnimationSampleTime,
     by_root: Vec<usize>,
-    by_id: HashMap<String, Vec<usize>>,
-    by_class: HashMap<String, Vec<usize>>,
-    by_attribute: HashMap<String, Vec<usize>>,
-    by_local: HashMap<String, Vec<usize>>,
+    by_id: FxHashMap<String, Vec<usize>>,
+    by_class: FxHashMap<String, Vec<usize>>,
+    by_attribute: FxHashMap<String, Vec<usize>>,
+    by_local: FxHashMap<String, Vec<usize>>,
     universal: Vec<usize>,
     candidate_slot_count: usize,
     /// `sel::before` / `sel::after` rules matched against their ordinary base
@@ -3023,18 +3106,18 @@ impl Stylesheet {
             host_rules: Vec::new(),
             slotted_rules: Vec::new(),
             invalidation_map: InvalidationMap { quirks, ..Default::default() },
-            registered_custom_properties: HashMap::new(),
+            registered_custom_properties: fx_hash_map(),
             container_conditions: vec![ContainerConditionNode {
                 parent: ContainerConditionId::NONE,
                 alternatives: Vec::new(),
             }],
-            keyframes: HashMap::new(),
+            keyframes: fx_hash_map(),
             animation_sample_time,
             by_root: Vec::new(),
-            by_id: HashMap::new(),
-            by_class: HashMap::new(),
-            by_attribute: HashMap::new(),
-            by_local: HashMap::new(),
+            by_id: fx_hash_map(),
+            by_class: fx_hash_map(),
+            by_attribute: fx_hash_map(),
+            by_local: fx_hash_map(),
             universal: Vec::new(),
             candidate_slot_count: 0,
             before_rules: PseudoRuleMap { quirks, ..Default::default() },
@@ -3240,10 +3323,11 @@ impl Stylesheet {
                     &decls,
                     order,
                 );
-                let (normal_decls, important_decls) = crate::style::partition_declarations(&decls);
+                let (normal_decls, important_decls) =
+                    crate::style::partition_parsed_declarations(&decls);
                 let specificity = sel.specificity();
-                let normal_flags = declaration_stream_flags(&normal_decls);
-                let important_flags = declaration_stream_flags(&important_decls);
+                let normal_flags = parsed_declaration_flags(&normal_decls);
+                let important_flags = parsed_declaration_flags(&important_decls);
                 let idx = sheet.rules.len();
                 if sel.matches_featureless_host() {
                     sheet.host_rules.push(idx);
@@ -3289,6 +3373,7 @@ impl Stylesheet {
                     normal_flags,
                     important_flags,
                     candidate_slot,
+                    always_matches: sel_trim == "*",
                     order,
                     container_condition_id,
                     layer,
@@ -3341,7 +3426,16 @@ impl Stylesheet {
         Option<LayoutStyle>,
         Option<LayoutStyle>,
     ) {
+        if self.before_rules.rules.is_empty()
+            && self.after_rules.rules.is_empty()
+            && self.placeholder_rules.rules.is_empty()
+        {
+            return (None, None, None);
+        }
         let mut build = |rules: &PseudoRuleMap, matcher: &mut Matcher, is_placeholder: bool| {
+            if rules.rules.is_empty() {
+                return None;
+            }
             let mut normal_matched: Vec<(u32, usize, usize)> = Vec::new();
             let mut important_matched: Vec<(u32, usize, usize)> = Vec::new();
             if rules.candidate_slot_count != 0 {
@@ -3629,13 +3723,12 @@ impl Stylesheet {
 
         let mut declarations = ShadowScopeDeclarations::default();
         for &(_, _, index) in &normal {
-            append_declaration_stream(&mut declarations.normal, &self.rules[index].normal_decls);
+            declarations.normal.extend(self.rules[index].normal_decls.iter().cloned());
         }
         for &(_, _, index) in &important {
-            append_declaration_stream(
-                &mut declarations.important,
-                &self.rules[index].important_decls,
-            );
+            declarations
+                .important
+                .extend(self.rules[index].important_decls.iter().cloned());
         }
         declarations
     }
@@ -3694,13 +3787,12 @@ impl Stylesheet {
 
         let mut declarations = ShadowScopeDeclarations::default();
         for &(_, _, index) in &normal {
-            append_declaration_stream(&mut declarations.normal, &self.rules[index].normal_decls);
+            declarations.normal.extend(self.rules[index].normal_decls.iter().cloned());
         }
         for &(_, _, index) in &important {
-            append_declaration_stream(
-                &mut declarations.important,
-                &self.rules[index].important_decls,
-            );
+            declarations
+                .important
+                .extend(self.rules[index].important_decls.iter().cloned());
         }
         declarations
     }
@@ -3762,7 +3854,7 @@ impl Stylesheet {
             matcher,
             nid,
             id,
-            classes,
+            ClassList::Slice(classes),
             local,
             style,
             parent_props,
@@ -3830,7 +3922,7 @@ impl Stylesheet {
             matcher,
             nid,
             id,
-            classes,
+            ClassList::Slice(classes),
             local,
             style,
             parent_props,
@@ -3857,7 +3949,7 @@ impl Stylesheet {
         matcher: &mut Matcher,
         nid: NodeId,
         id: Option<&str>,
-        classes: &[String],
+        class_attr: Option<&str>,
         local: &str,
         style: &mut LayoutStyle,
         parent_props: &HashMap<String, String>,
@@ -3872,7 +3964,7 @@ impl Stylesheet {
             matcher,
             nid,
             id,
-            classes,
+            ClassList::Attr(class_attr),
             local,
             style,
             parent_props,
@@ -3892,7 +3984,7 @@ impl Stylesheet {
         matcher: &mut Matcher,
         nid: NodeId,
         id: Option<&str>,
-        classes: &[String],
+        classes: ClassList<'_>,
         local: &str,
         style: &mut LayoutStyle,
         parent_props: &HashMap<String, String>,
@@ -3904,51 +3996,68 @@ impl Stylesheet {
         animation_timeline: &mut crate::AnimationTimelineState,
         ancestor_display_none: bool,
     ) -> Option<HashMap<String, String>> {
-        let shadow_host_declarations = shadow_host_sheet
-            .map(|sheet| {
-                sheet.shadow_host_declarations(tree, matcher, nid, evaluator.as_deref_mut())
-            })
-            .unwrap_or_default();
         let mut shadow_scope_declarations = ShadowScopeDeclarations::default();
-        append_declaration_stream(
-            &mut shadow_scope_declarations.normal,
-            &shadow_host_declarations.normal,
-        );
-        let mut slotted_declarations = Vec::with_capacity(slotted_scopes.len());
-        for scope in slotted_scopes {
-            slotted_declarations.push(scope.sheet.shadow_slotted_declarations(
-                tree,
-                matcher,
-                nid,
-                scope.host,
-                evaluator.as_deref_mut(),
-            ));
+        if shadow_host_sheet.is_some() || !slotted_scopes.is_empty() {
+            let shadow_host_declarations = shadow_host_sheet
+                .map(|sheet| {
+                    sheet.shadow_host_declarations(tree, matcher, nid, evaluator.as_deref_mut())
+                })
+                .unwrap_or_default();
+            shadow_scope_declarations
+                .normal
+                .extend(shadow_host_declarations.normal);
+            let mut slotted_declarations = Vec::with_capacity(slotted_scopes.len());
+            for scope in slotted_scopes {
+                slotted_declarations.push(scope.sheet.shadow_slotted_declarations(
+                    tree,
+                    matcher,
+                    nid,
+                    scope.host,
+                    evaluator.as_deref_mut(),
+                ));
+            }
+            // Match Gecko's ShadowCascadeOrder: normal declarations progress from
+            // the host's own (innermost) tree through outer slot scopes toward the
+            // document. Important declarations reverse that order.
+            for declarations in slotted_declarations.iter().rev() {
+                shadow_scope_declarations
+                    .normal
+                    .extend(declarations.normal.iter().cloned());
+            }
+            for declarations in slotted_declarations {
+                shadow_scope_declarations
+                    .important
+                    .extend(declarations.important);
+            }
+            shadow_scope_declarations
+                .important
+                .extend(shadow_host_declarations.important);
         }
-        // Match Gecko's ShadowCascadeOrder: normal declarations progress from
-        // the host's own (innermost) tree through outer slot scopes toward the
-        // document. Important declarations reverse that order.
-        for declarations in slotted_declarations.iter().rev() {
-            append_declaration_stream(
-                &mut shadow_scope_declarations.normal,
-                &declarations.normal,
-            );
-        }
-        for declarations in &slotted_declarations {
-            append_declaration_stream(
-                &mut shadow_scope_declarations.important,
-                &declarations.important,
-            );
-        }
-        append_declaration_stream(
-            &mut shadow_scope_declarations.important,
-            &shadow_host_declarations.important,
-        );
         // Keep the two cascade priorities separate from the outset. A typical
         // stylesheet has very few important declarations, so cloning and
         // sorting every matching normal-only rule into an empty important pass
         // is substantial wasted work on every element.
-        let mut normal_matched: Vec<(u32, usize, usize)> = Vec::new();
-        let mut important_matched: Vec<(u32, usize, usize)> = Vec::new();
+        // Reuse thread-local match buffers to avoid per-element heap allocs.
+        thread_local! {
+            static MATCH_SCRATCH: std::cell::RefCell<(Vec<(u32, usize, usize)>, Vec<(u32, usize, usize)>)> =
+                std::cell::RefCell::new((Vec::with_capacity(16), Vec::with_capacity(4)));
+        }
+        let mut normal_matched: Vec<(u32, usize, usize)> = MATCH_SCRATCH.with(|cell| {
+            cell.try_borrow_mut()
+                .map(|mut pair| {
+                    pair.0.clear();
+                    std::mem::take(&mut pair.0)
+                })
+                .unwrap_or_default()
+        });
+        let mut important_matched: Vec<(u32, usize, usize)> = MATCH_SCRATCH.with(|cell| {
+            cell.try_borrow_mut()
+                .map(|mut pair| {
+                    pair.1.clear();
+                    std::mem::take(&mut pair.1)
+                })
+                .unwrap_or_default()
+        });
         if self.candidate_slot_count != 0 {
             matcher.begin_candidate_collection(self.candidate_slot_count);
         }
@@ -3966,7 +4075,7 @@ impl Stylesheet {
                         }
                         // Container lookup is an ancestor walk. Keep it behind
                         // selector matching and cache the result per condition.
-                        if matcher.matches(tree, nid, &rule.sel)
+                        if (rule.always_matches || matcher.matches(tree, nid, &rule.sel))
                             && self.container_condition_is_active(
                                 rule.container_condition_id,
                                 nid,
@@ -3991,26 +4100,45 @@ impl Stylesheet {
             &mut normal_matched,
             &mut important_matched,
         );
-        if is_root_element(tree, nid) {
+        if !self.by_root.is_empty() && is_root_element(tree, nid) {
             consider(
-                (!self.by_root.is_empty()).then_some(&self.by_root),
+                Some(&self.by_root),
                 &mut normal_matched,
                 &mut important_matched,
             );
         }
+        let quirks = tree.is_quirks();
         if let Some(id) = id {
-            consider(
-                self.by_id.get(selector_bucket_key(id, tree.is_quirks()).as_ref()),
-                &mut normal_matched,
-                &mut important_matched,
-            );
+            if !self.by_id.is_empty() {
+                consider(
+                    self.by_id.get(selector_bucket_key(id, quirks).as_ref()),
+                    &mut normal_matched,
+                    &mut important_matched,
+                );
+            }
         }
-        for c in classes {
-            consider(
-                self.by_class.get(selector_bucket_key(c, tree.is_quirks()).as_ref()),
-                &mut normal_matched,
-                &mut important_matched,
-            );
+        if !self.by_class.is_empty() {
+            match classes {
+                ClassList::Slice(slice) => {
+                    for c in slice {
+                        consider(
+                            self.by_class.get(selector_bucket_key(c, quirks).as_ref()),
+                            &mut normal_matched,
+                            &mut important_matched,
+                        );
+                    }
+                }
+                ClassList::Attr(Some(attr)) => {
+                    for c in attr.split_whitespace() {
+                        consider(
+                            self.by_class.get(selector_bucket_key(c, quirks).as_ref()),
+                            &mut normal_matched,
+                            &mut important_matched,
+                        );
+                    }
+                }
+                ClassList::Attr(None) => {}
+            }
         }
         if !self.by_attribute.is_empty() {
             if let Some(node) = tree.borrow_node(nid) {
@@ -4071,10 +4199,18 @@ impl Stylesheet {
         // Pass 1: collect this element's own custom properties (`--x: value`),
         // in cascade order (last wins), layered over the inherited map. Custom
         // properties cascade fully before any `var()` is substituted.
-        let inline_normal_flags = declaration_stream_flags(&inline_normal);
-        let inline_important_flags = declaration_stream_flags(&inline_important);
-        let shadow_normal_flags = declaration_stream_flags(&shadow_scope_declarations.normal);
-        let shadow_important_flags = declaration_stream_flags(&shadow_scope_declarations.important);
+        let inline_normal_flags = if inline_normal.is_empty() {
+            DeclarationStreamFlags::default()
+        } else {
+            declaration_stream_flags(&inline_normal)
+        };
+        let inline_important_flags = if inline_important.is_empty() {
+            DeclarationStreamFlags::default()
+        } else {
+            declaration_stream_flags(&inline_important)
+        };
+        let shadow_normal_flags = parsed_declaration_flags(&shadow_scope_declarations.normal);
+        let shadow_important_flags = parsed_declaration_flags(&shadow_scope_declarations.important);
         let has_own_custom_properties = shadow_normal_flags.has_custom_properties
             || shadow_important_flags.has_custom_properties
             || inline_normal_flags.has_custom_properties
@@ -4108,39 +4244,47 @@ impl Stylesheet {
             None
         } else {
             let mut own: Vec<(String, String)> = Vec::new();
-            let mut collect_custom = |css: &str| {
-                for decl in crate::style::split_declarations(css) {
+            let collect_custom_str = |own: &mut Vec<(String, String)>, css: &str| {
+                crate::style::for_each_declaration(css, |decl| {
                     if let Some((name, val)) = decl.split_once(':') {
                         let name = name.trim();
                         if name.starts_with("--") && name.len() > 2 {
                             own.push((name.to_string(), val.trim().to_string()));
                         }
                     }
+                });
+            };
+            let collect_custom_parsed = |own: &mut Vec<(String, String)>, decls: &[ParsedDecl]| {
+                for decl in decls {
+                    let name = decl.name.as_ref();
+                    if name.starts_with("--") && name.len() > 2 {
+                        own.push((name.to_string(), decl.value.to_string()));
+                    }
                 }
             };
             if shadow_normal_flags.has_custom_properties {
-                collect_custom(&shadow_scope_declarations.normal);
+                collect_custom_parsed(&mut own, &shadow_scope_declarations.normal);
             }
             for &(_, _, i) in &normal_matched {
                 let rule = &self.rules[i];
                 if rule.normal_flags.has_custom_properties {
-                    collect_custom(&rule.normal_decls);
+                    collect_custom_parsed(&mut own, &rule.normal_decls);
                 }
             }
             if inline_normal_flags.has_custom_properties {
-                collect_custom(&inline_normal);
+                collect_custom_str(&mut own, &inline_normal);
             }
             for &(_, _, i) in &important_matched {
                 let rule = &self.rules[i];
                 if rule.important_flags.has_custom_properties {
-                    collect_custom(&rule.important_decls);
+                    collect_custom_parsed(&mut own, &rule.important_decls);
                 }
             }
             if inline_important_flags.has_custom_properties {
-                collect_custom(&inline_important);
+                collect_custom_str(&mut own, &inline_important);
             }
             if shadow_important_flags.has_custom_properties {
-                collect_custom(&shadow_scope_declarations.important);
+                collect_custom_parsed(&mut own, &shadow_scope_declarations.important);
             }
 
             let mut resolved_props = parent_props.clone();
@@ -4243,14 +4387,10 @@ impl Stylesheet {
         // across the complete author cascade before applying any color-valued
         // property. The style starts with its inherited scheme.
         if shadow_normal_flags.has_color_scheme {
-            let expanded = substitute_declarations(
+            apply_parsed_color_scheme(
+                style,
                 &shadow_scope_declarations.normal,
                 props,
-                shadow_normal_flags.has_var,
-            );
-            crate::style::apply_color_scheme_declarations_from(
-                style,
-                &expanded,
                 inherited_color_scheme_dark,
             );
         }
@@ -4259,13 +4399,7 @@ impl Stylesheet {
             if !rule.normal_flags.has_color_scheme {
                 continue;
             }
-            let expanded =
-                substitute_declarations(&rule.normal_decls, props, rule.normal_flags.has_var);
-            crate::style::apply_color_scheme_declarations_from(
-                style,
-                &expanded,
-                inherited_color_scheme_dark,
-            );
+            apply_parsed_color_scheme(style, &rule.normal_decls, props, inherited_color_scheme_dark);
         }
         if inline_normal_flags.has_color_scheme {
             let expanded =
@@ -4281,11 +4415,10 @@ impl Stylesheet {
             if !rule.important_flags.has_color_scheme {
                 continue;
             }
-            let expanded =
-                substitute_declarations(&rule.important_decls, props, rule.important_flags.has_var);
-            crate::style::apply_color_scheme_declarations_from(
+            apply_parsed_color_scheme(
                 style,
-                &expanded,
+                &rule.important_decls,
+                props,
                 inherited_color_scheme_dark,
             );
         }
@@ -4299,34 +4432,26 @@ impl Stylesheet {
             );
         }
         if shadow_important_flags.has_color_scheme {
-            let expanded = substitute_declarations(
+            apply_parsed_color_scheme(
+                style,
                 &shadow_scope_declarations.important,
                 props,
-                shadow_important_flags.has_var,
-            );
-            crate::style::apply_color_scheme_declarations_from(
-                style,
-                &expanded,
                 inherited_color_scheme_dark,
             );
         }
 
         // Pass 2: apply normal declarations with `var()` substituted against
         // the resolved custom-property map.
-        let expanded = substitute_declarations(
-            &shadow_scope_declarations.normal,
-            props,
-            shadow_normal_flags.has_var,
-        );
-        crate::style::apply_declarations_with_locked_color_scheme(style, &expanded);
+        if !shadow_scope_declarations.normal.is_empty() {
+            apply_parsed_declarations(style, &shadow_scope_declarations.normal, props);
+        }
         for &(_, _, i) in &normal_matched {
-            let rule = &self.rules[i];
-            let expanded =
-                substitute_declarations(&rule.normal_decls, props, rule.normal_flags.has_var);
+            apply_parsed_declarations(style, &self.rules[i].normal_decls, props);
+        }
+        if !inline_normal.is_empty() {
+            let expanded = substitute_declarations(&inline_normal, props, inline_normal_flags.has_var);
             crate::style::apply_declarations_with_locked_color_scheme(style, &expanded);
         }
-        let expanded = substitute_declarations(&inline_normal, props, inline_normal_flags.has_var);
-        crate::style::apply_declarations_with_locked_color_scheme(style, &expanded);
 
         // Animation control properties from author !important participate in
         // computed timing, while the animated value itself remains below the
@@ -4346,18 +4471,23 @@ impl Stylesheet {
             // The winning display declaration participates in animation
             // eligibility, including !important and shadow-scope declarations.
             for &(_, _, i) in &important_matched {
-                let rule = &self.rules[i];
-                let expanded = substitute_declarations(
-                    &rule.important_decls, props, rule.important_flags.has_var,
+                apply_parsed_animation_declarations(
+                    &mut animation_style,
+                    &self.rules[i].important_decls,
+                    props,
                 );
+            }
+            if !inline_important.is_empty() {
+                let expanded = substitute_declarations(&inline_important, props, inline_important_flags.has_var);
                 crate::style::apply_animation_declarations(&mut animation_style, &expanded);
             }
-            let expanded = substitute_declarations(&inline_important, props, inline_important_flags.has_var);
-            crate::style::apply_animation_declarations(&mut animation_style, &expanded);
-            let expanded = substitute_declarations(
-                &shadow_scope_declarations.important, props, shadow_important_flags.has_var,
-            );
-            crate::style::apply_animation_declarations(&mut animation_style, &expanded);
+            if !shadow_scope_declarations.important.is_empty() {
+                apply_parsed_animation_declarations(
+                    &mut animation_style,
+                    &shadow_scope_declarations.important,
+                    props,
+                );
+            }
             if ancestor_display_none || animation_style.display == crate::Display::None {
                 animation_timeline.suppress_css_animation(nid, animation_sample);
             } else if let Some(name) = animation_style.animation_name.as_deref() {
@@ -4421,20 +4551,16 @@ impl Stylesheet {
                 .any(|&(_, _, i)| self.rules[i].important_flags.has_opacity);
 
         for &(_, _, i) in &important_matched {
-            let rule = &self.rules[i];
+            apply_parsed_declarations(style, &self.rules[i].important_decls, props);
+        }
+        if !inline_important.is_empty() {
             let expanded =
-                substitute_declarations(&rule.important_decls, props, rule.important_flags.has_var);
+                substitute_declarations(&inline_important, props, inline_important_flags.has_var);
             crate::style::apply_declarations_with_locked_color_scheme(style, &expanded);
         }
-        let expanded =
-            substitute_declarations(&inline_important, props, inline_important_flags.has_var);
-        crate::style::apply_declarations_with_locked_color_scheme(style, &expanded);
-        let expanded = substitute_declarations(
-            &shadow_scope_declarations.important,
-            props,
-            shadow_important_flags.has_var,
-        );
-        crate::style::apply_declarations_with_locked_color_scheme(style, &expanded);
+        if !shadow_scope_declarations.important.is_empty() {
+            apply_parsed_declarations(style, &shadow_scope_declarations.important, props);
+        }
         style.waapi_sample_state =
             waapi_underlying_transform_ops.map(|underlying_transform_ops| {
                 Box::new(crate::WaapiSampleState {
@@ -4444,6 +4570,18 @@ impl Stylesheet {
                     opacity_fast_path: !important_has_opacity,
                 })
             });
+        MATCH_SCRATCH.with(|cell| {
+            if let Ok(mut pair) = cell.try_borrow_mut() {
+                normal_matched.clear();
+                important_matched.clear();
+                if normal_matched.capacity() <= 256 {
+                    pair.0 = normal_matched;
+                }
+                if important_matched.capacity() <= 256 {
+                    pair.1 = important_matched;
+                }
+            }
+        });
         effective
     }
 }

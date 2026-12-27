@@ -404,6 +404,84 @@ pub struct DomLayout {
     /// no DOM node of their own, but unlike the legacy text-only fast path
     /// they participate in layout with their pseudo style's real box model.
     pub(crate) generated_boxes: Vec<GeneratedBox>,
+    /// Conservative bottom-up union of transformed viewport border boxes for
+    /// every hittable element in each node's subtree (skipping `display:none`).
+    /// Enables sound spatial pruning in `hit_test_point` even when `overflow:
+    /// visible`, positioned children, or transforms extend outside a parent box.
+    subtree_bounds: crate::fxhash::FxHashMap<NodeId, Rect>,
+}
+
+fn compute_hit_subtree_bounds(
+    tree: &DomTree,
+    rects: &HashMap<NodeId, Rect>,
+    styles: &HashMap<NodeId, crate::LayoutStyle>,
+    translates: &HashMap<NodeId, (f32, f32)>,
+    transforms: &HashMap<NodeId, crate::Affine2>,
+) -> crate::fxhash::FxHashMap<NodeId, Rect> {
+    let mut bounds = crate::fxhash::fx_hash_map_with_capacity(rects.len() + 2);
+    let doc = tree.document();
+    let mut stack: Vec<(NodeId, bool)> = Vec::with_capacity(64);
+    stack.push((doc, false));
+    while let Some((id, visited)) = stack.pop() {
+        if !visited {
+            if let Some(style) = styles.get(&id) {
+                if style.display == crate::Display::None {
+                    continue;
+                }
+            }
+            stack.push((id, true));
+            let mut child = tree.with_node(id, |n| n.first_child).flatten();
+            while let Some(c) = child {
+                let next = tree.with_node(c, |n| n.next_sibling).flatten();
+                stack.push((c, false));
+                child = next;
+            }
+        } else {
+            let mut acc: Option<Rect> = None;
+            let is_elem = tree.with_node(id, |n| n.is_element()).unwrap_or(false);
+            if is_elem {
+                let hittable = styles.get(&id).is_none_or(|s| {
+                    s.display != crate::Display::None
+                        && !s.computed_visibility_hidden
+                        && s.pointer_events_none != Some(true)
+                });
+                if hittable {
+                    if let Some(&base) = rects.get(&id) {
+                        let r = if let Some(t) = transforms.get(&id) {
+                            t.map_rect(base)
+                        } else if let Some(&(dx, dy)) = translates.get(&id) {
+                            Rect {
+                                x: base.x + dx,
+                                y: base.y + dy,
+                                width: base.width,
+                                height: base.height,
+                            }
+                        } else {
+                            base
+                        };
+                        if r.width > 0.0 && r.height > 0.0 {
+                            acc = Some(r);
+                        }
+                    }
+                }
+            }
+            let mut child = tree.with_node(id, |n| n.first_child).flatten();
+            while let Some(c) = child {
+                let next = tree.with_node(c, |n| n.next_sibling).flatten();
+                if let Some(&cb) = bounds.get(&c) {
+                    acc = Some(match acc {
+                        Some(a) => a.union(&cb),
+                        None => cb,
+                    });
+                }
+                child = next;
+            }
+            if let Some(r) = acc {
+                bounds.insert(id, r);
+            }
+        }
+    }
+    bounds
 }
 
 impl DomLayout {
@@ -437,21 +515,32 @@ impl DomLayout {
     /// order, respecting `visibility: hidden` and `pointer-events: none`.
     pub fn hit_test_point(&self, tree: &DomTree, x: f32, y: f32) -> Option<NodeId> {
         fn walk(layout: &DomLayout, tree: &DomTree, id: NodeId, x: f32, y: f32) -> Option<NodeId> {
-            let children = tree.children(id);
-            for &child in children.iter().rev() {
-                if let Some(hit) = walk(layout, tree, child, x, y) {
-                    return Some(hit);
-                }
-            }
-            let node = tree.get_node(id)?;
-            if !matches!(node.data, obscura_dom::NodeData::Element { .. }) {
+            let Some(&sb) = layout.subtree_bounds.get(&id) else {
+                return None;
+            };
+            if !(x >= sb.x && x < sb.x + sb.width && y >= sb.y && y < sb.y + sb.height) {
                 return None;
             }
-            if let Some(style) = layout.styles.get(&id) {
-                if style.display == crate::Display::None
-                    || style.computed_visibility_hidden
-                    || style.pointer_events_none == Some(true)
-                {
+            let style = layout.styles.get(&id);
+            if let Some(style) = style {
+                if style.display == crate::Display::None {
+                    return None;
+                }
+            }
+            let (is_elem, mut child) = tree
+                .with_node(id, |n| (n.is_element(), n.last_child))
+                .unwrap_or((false, None));
+            while let Some(c) = child {
+                if let Some(hit) = walk(layout, tree, c, x, y) {
+                    return Some(hit);
+                }
+                child = tree.with_node(c, |n| n.prev_sibling).flatten();
+            }
+            if !is_elem {
+                return None;
+            }
+            if let Some(style) = style {
+                if style.computed_visibility_hidden || style.pointer_events_none == Some(true) {
                     return None;
                 }
             }
@@ -1248,6 +1337,13 @@ impl DomLayout {
                 }
             }
         }
+        self.subtree_bounds = compute_hit_subtree_bounds(
+            tree,
+            &self.rects,
+            &self.styles,
+            &self.translates,
+            &self.transforms,
+        );
     }
 
     /// Nodes whose painted coordinate space is anchored to the initial
@@ -2149,7 +2245,7 @@ fn resolve_inline_percentage_heights(
     taffy_root: taffy::NodeId,
     id_map: &HashMap<taffy::NodeId, NodeId>,
     styles: &HashMap<NodeId, crate::LayoutStyle>,
-    definite_height_nodes: &HashSet<NodeId>,
+    definite_height_nodes: &crate::fxhash::FxHashSet<NodeId>,
 ) -> bool {
     if definite_height_nodes.is_empty()
         || !styles
@@ -2167,7 +2263,7 @@ fn resolve_inline_percentage_heights(
         containing_block_height: f32,
         id_map: &HashMap<taffy::NodeId, NodeId>,
         styles: &HashMap<NodeId, crate::LayoutStyle>,
-        definite_height_nodes: &HashSet<NodeId>,
+        definite_height_nodes: &crate::fxhash::FxHashSet<NodeId>,
         changed: &mut bool,
     ) {
         let Ok(layout) = taffy_tree.layout(node) else {
@@ -2641,24 +2737,62 @@ fn legacy_font_size_hint(value: &str) -> Option<&'static str> {
 /// Apply HTML presentational attributes at their cascade origin: above the UA
 /// defaults, but below every author stylesheet and style attribute.
 fn apply_presentational_hints(node: &obscura_dom::tree::Node, style: &mut crate::LayoutStyle) {
-    if node.as_element().is_some_and(|name| {
+    let Some(attrs) = node.attrs() else {
+        return;
+    };
+    if attrs.is_empty() {
+        return;
+    }
+    let elem = node.as_element();
+    let is_html_font = elem.is_some_and(|name| {
         name.local.as_ref() == "font" && name.ns.as_ref() == "http://www.w3.org/1999/xhtml"
-    }) {
-        if let Some(hint) = node.get_attribute("size").and_then(legacy_font_size_hint) {
-            crate::style::apply_inline(style, hint);
+    });
+    let is_svg = elem.is_some_and(|element| element.local.as_ref() == "svg");
+
+    let mut size: Option<&str> = None;
+    let mut dir: Option<&str> = None;
+    let mut color: Option<&str> = None;
+    let mut bgcolor: Option<&str> = None;
+    let mut width: Option<&str> = None;
+    let mut align: Option<&str> = None;
+    let mut valign: Option<&str> = None;
+    let mut cellspacing: Option<&str> = None;
+    let mut height: Option<&str> = None;
+    let mut view_box: Option<&str> = None;
+    let mut viewbox_lower: Option<&str> = None;
+
+    for attr in attrs {
+        match attr.name.local.as_ref() {
+            "size" if is_html_font && size.is_none() => size = Some(&attr.value),
+            "dir" if dir.is_none() => dir = Some(&attr.value),
+            "color" if color.is_none() => color = Some(&attr.value),
+            "bgcolor" if bgcolor.is_none() => bgcolor = Some(&attr.value),
+            "width" if width.is_none() => width = Some(&attr.value),
+            "align" if align.is_none() => align = Some(&attr.value),
+            "valign" if valign.is_none() => valign = Some(&attr.value),
+            "cellspacing" if cellspacing.is_none() => cellspacing = Some(&attr.value),
+            "height" if height.is_none() => height = Some(&attr.value),
+            "viewBox" if is_svg && view_box.is_none() => view_box = Some(&attr.value),
+            "viewbox" if is_svg && viewbox_lower.is_none() => viewbox_lower = Some(&attr.value),
+            _ => {}
         }
     }
-    if let Some(direction) = node.get_attribute("dir") {
-        style.direction = match direction.trim().to_ascii_lowercase().as_str() {
-            "ltr" => Some(taffy::Direction::Ltr),
-            "rtl" => Some(taffy::Direction::Rtl),
-            _ => style.direction,
-        };
+
+    if let Some(hint) = size.and_then(legacy_font_size_hint) {
+        crate::style::apply_inline(style, hint);
     }
-    if let Some(color) = node.get_attribute("color") {
+    if let Some(direction) = dir {
+        let trimmed = direction.trim();
+        if trimmed.eq_ignore_ascii_case("ltr") {
+            style.direction = Some(taffy::Direction::Ltr);
+        } else if trimmed.eq_ignore_ascii_case("rtl") {
+            style.direction = Some(taffy::Direction::Rtl);
+        }
+    }
+    if let Some(color) = color {
         crate::style::apply_inline(style, &format!("color: {}", color));
     }
-    if let Some(bgcolor) = node.get_attribute("bgcolor") {
+    if let Some(bgcolor) = bgcolor {
         crate::style::apply_inline(style, &format!("background-color: {}", bgcolor));
     }
     // The canvas bitmap establishes intrinsic dimensions. An authored
@@ -2677,38 +2811,34 @@ fn apply_presentational_hints(node: &obscura_dom::tree::Node, style: &mut crate:
         style.intrinsic_size = Some((width, height));
         style.aspect_ratio = bitmap.ratio;
         style.aspect_ratio_is_intrinsic = bitmap.ratio.is_some();
-    } else if let Some(width) = node.get_attribute("width") {
-        if width.chars().all(|c| c.is_ascii_digit()) {
+    } else if let Some(width) = width {
+        if width.bytes().all(|b| b.is_ascii_digit()) {
             crate::style::apply_inline(style, &format!("width: {}px", width));
         } else {
             crate::style::apply_inline(style, &format!("width: {}", width));
         }
     }
-    if let Some(align) = node.get_attribute("align") {
+    if let Some(align) = align {
         crate::style::apply_inline(style, &format!("text-align: {}", align));
     }
-    if let Some(valign) = node.get_attribute("valign") {
+    if let Some(valign) = valign {
         crate::style::apply_inline(style, &format!("vertical-align: {}", valign));
     }
-    if let Some(cellspacing) = node.get_attribute("cellspacing") {
-        if cellspacing.chars().all(|c| c.is_ascii_digit()) {
+    if let Some(cellspacing) = cellspacing {
+        if cellspacing.bytes().all(|b| b.is_ascii_digit()) {
             crate::style::apply_inline(style, &format!("border-spacing: {}px", cellspacing));
         }
     }
-    if let Some(height) = node.get_attribute("height").filter(|_| !canvas) {
-        if height.chars().all(|c| c.is_ascii_digit()) {
+    if let Some(height) = height.filter(|_| !canvas) {
+        if height.bytes().all(|b| b.is_ascii_digit()) {
             crate::style::apply_inline(style, &format!("height: {}px", height));
         } else {
             crate::style::apply_inline(style, &format!("height: {}", height));
         }
     }
     if style.aspect_ratio.is_none() {
-        let aw = node
-            .get_attribute("width")
-            .and_then(|w| w.parse::<f32>().ok());
-        let ah = node
-            .get_attribute("height")
-            .and_then(|h| h.parse::<f32>().ok());
+        let aw = width.and_then(|w| w.parse::<f32>().ok());
+        let ah = height.and_then(|h| h.parse::<f32>().ok());
         if let (Some(w), Some(h)) = (aw, ah) {
             if w > 0.0 && h > 0.0 {
                 style.aspect_ratio = Some(w / h);
@@ -2717,19 +2847,8 @@ fn apply_presentational_hints(node: &obscura_dom::tree::Node, style: &mut crate:
             }
         }
     }
-    // An inline SVG with one CSS axis and a viewBox derives the other axis
-    // from the viewBox's intrinsic aspect ratio. Framework logos commonly set
-    // only a responsive utility width (`w-24 lg:w-28`) and rely on this rule;
-    // without it the SVG border box had zero height and paint skipped it.
-    if style.aspect_ratio.is_none()
-        && node
-            .as_element()
-            .map_or(false, |element| element.local.as_ref() == "svg")
-    {
-        if let Some(view_box) = node
-            .get_attribute("viewBox")
-            .or_else(|| node.get_attribute("viewbox"))
-        {
+    if style.aspect_ratio.is_none() && is_svg {
+        if let Some(view_box) = view_box.or(viewbox_lower) {
             let values: Vec<f32> = view_box
                 .split(|c: char| c.is_ascii_whitespace() || c == ',')
                 .filter(|part| !part.is_empty())
@@ -3093,18 +3212,30 @@ fn cascade_node_style(
         // reveal them by removing it (eBay's homepage interstitial uses
         // `.lightbox-dialog[role=dialog]:not([hidden]){display:flex}`), so
         // without this the hidden overlay paints its full-page dark backdrop.
-        if let Some(h) = node.get_attribute("hidden") {
+        let mut hidden_attr: Option<&str> = None;
+        let mut node_id: Option<&str> = None;
+        let mut class_attr: Option<&str> = None;
+        let mut style_attr: Option<&str> = None;
+        if let Some(attrs) = node.attrs() {
+            for attr in attrs {
+                match attr.name.local.as_ref() {
+                    "hidden" if hidden_attr.is_none() => hidden_attr = Some(&attr.value),
+                    "id" if node_id.is_none() => node_id = Some(&attr.value),
+                    "class" if class_attr.is_none() => class_attr = Some(&attr.value),
+                    "style" if style_attr.is_none() => style_attr = Some(&attr.value),
+                    _ => {}
+                }
+            }
+        }
+        if let Some(h) = hidden_attr {
             if !h.eq_ignore_ascii_case("until-found") {
                 style.display = crate::Display::None;
             }
         }
         apply_presentational_hints(&node, &mut style);
-        apply_picture_source_hints(tree, id, viewport, &mut style);
-        let node_id = node.get_attribute("id");
-        let classes: Vec<String> = node
-            .get_attribute("class")
-            .map(|c| c.split_whitespace().map(|s| s.to_string()).collect())
-            .unwrap_or_default();
+        if elem.local.as_ref() == "img" {
+            apply_picture_source_hints(tree, id, viewport, &mut style);
+        }
         let shadow_host_sheet = tree
             .shadow_root(id)
             .and_then(|root| shadow_sheets.get(&root));
@@ -3136,11 +3267,11 @@ fn cascade_node_style(
             matcher,
             id,
             node_id,
-            &classes,
+            class_attr,
             elem.local.as_ref(),
             &mut style,
             parent_props,
-            node.get_attribute("style"),
+            style_attr,
             container_evaluator.as_deref_mut(),
             animation_sample,
             animation_timeline,
@@ -5162,16 +5293,187 @@ pub fn accessibility_styles_without_layout(
     let sheet = cache.get(tree, &sources, viewport, media_type).unwrap_or_else(|| std::sync::Arc::new(
         crate::css::Stylesheet::parse_for_viewport_and_media(tree, &sources, viewport, media_type),
     ));
-    let mut cascade = NonGeometricStyleCache::from_sheet(tree, viewport, sheet);
-    let mut result = HashMap::new();
-    for id in tree.descendants(tree.document()) {
-        if !tree.with_node(id, |node| node.is_element()).unwrap_or(false) { continue; }
-        let style = cascade.resolve_style(tree, id, "visibility")?;
-        if style.animation_name.is_some() { return None; }
-        result.insert(id, (style.display == crate::Display::None, style.visibility_hidden));
-        let path = &cascade.path;
-        cascade.styles.retain(|id, _| path.contains(id));
-        cascade.ancestors.retain(|id, _| path.contains(id));
+    let quirks = tree.is_quirks();
+    let has_container_queries = sheet.has_container_queries();
+    let mut matcher = tree.matcher();
+    let mut styles: HashMap<NodeId, crate::LayoutStyle> = HashMap::with_capacity(32);
+    let mut custom_properties: HashMap<NodeId, std::rc::Rc<HashMap<String, String>>> =
+        HashMap::with_capacity(32);
+    let shadow_sheets: HashMap<NodeId, std::sync::Arc<crate::css::Stylesheet>> = HashMap::new();
+    let mut timeline = crate::AnimationTimelineState::default();
+    let mut result = HashMap::with_capacity(tree.len() / 2);
+
+    struct Visit {
+        id: NodeId,
+        props: std::rc::Rc<HashMap<String, String>>,
+        cell_padding: Option<f32>,
+        dark: bool,
+        color: Option<[u8; 4]>,
+        pointer_events: bool,
+        visibility_hidden: bool,
+        ancestor_display_none: bool,
+        parent_is_item_container: bool,
+        root: bool,
+        unrendered_in_details: bool,
+    }
+    enum Work {
+        Enter(Visit),
+        Leave(NodeId),
+    }
+
+    let root_props = std::rc::Rc::new(HashMap::new());
+    let mut work: Vec<Work> = Vec::with_capacity(64);
+    let doc = tree.document();
+    if tree.shadow_root(doc).is_some() || tree.is_shadow_root(doc) {
+        return None;
+    }
+    for &child in tree.children(doc).iter().rev() {
+        work.push(Work::Enter(Visit {
+            id: child,
+            props: root_props.clone(),
+            cell_padding: None,
+            dark: false,
+            color: None,
+            pointer_events: false,
+            visibility_hidden: false,
+            ancestor_display_none: false,
+            parent_is_item_container: false,
+            root: true,
+            unrendered_in_details: false,
+        }));
+    }
+
+    while let Some(step) = work.pop() {
+        match step {
+            Work::Leave(id) => {
+                matcher.pop_ancestor();
+                styles.remove(&id);
+                custom_properties.remove(&id);
+            }
+            Work::Enter(visit) => {
+                let id = visit.id;
+                if tree.shadow_root(id).is_some() || tree.is_shadow_root(id) {
+                    return None;
+                }
+                let is_element = tree.with_node(id, |node| node.is_element()).unwrap_or(false);
+                if !is_element {
+                    for &child in tree.children(id).iter().rev() {
+                        work.push(Work::Enter(Visit {
+                            id: child,
+                            props: visit.props.clone(),
+                            cell_padding: visit.cell_padding,
+                            dark: visit.dark,
+                            color: visit.color,
+                            pointer_events: visit.pointer_events,
+                            visibility_hidden: visit.visibility_hidden,
+                            ancestor_display_none: visit.ancestor_display_none,
+                            parent_is_item_container: visit.parent_is_item_container,
+                            root: visit.root,
+                            unrendered_in_details: false,
+                        }));
+                    }
+                    continue;
+                }
+                let (next_props, next_padding, next_dark, _) = cascade_node_style(
+                    tree,
+                    id,
+                    &sheet,
+                    &sheet,
+                    &shadow_sheets,
+                    &mut matcher,
+                    &mut styles,
+                    &mut custom_properties,
+                    &visit.props,
+                    &mut None,
+                    quirks,
+                    viewport,
+                    crate::AnimationSample::default(),
+                    &mut timeline,
+                    visit.cell_padding,
+                    visit.dark,
+                    None,
+                    visit.ancestor_display_none,
+                )?;
+                matcher.push_ancestor(tree, id);
+                work.push(Work::Leave(id));
+
+                let style = styles.get_mut(&id)?;
+                if tree
+                    .with_node(id, |node| {
+                        node.as_element()
+                            .is_some_and(|element| element.local.as_ref() == "input")
+                            && node
+                                .get_attribute("type")
+                                .is_some_and(|kind| kind.trim().eq_ignore_ascii_case("hidden"))
+                    })
+                    .unwrap_or(false)
+                {
+                    style.display = crate::Display::None;
+                }
+                let ancestor_display_none =
+                    visit.ancestor_display_none || style.display == crate::Display::None;
+                if style.display_inherit
+                    || style.animation_name.is_some()
+                    || (has_container_queries
+                        && (style.container_type != crate::ContainerType::Normal
+                            || !style.container_names.is_empty()))
+                {
+                    return None;
+                }
+                let color = style.color.or(visit.color);
+                style.color = color;
+                let pointer_events = style.pointer_events_none.unwrap_or(visit.pointer_events);
+                style.pointer_events_none = Some(pointer_events);
+                let visibility_hidden = style.visibility_hidden.unwrap_or(visit.visibility_hidden);
+                style.computed_visibility_hidden = visibility_hidden;
+
+                let is_item = visit.parent_is_item_container
+                    && !style.display_contents
+                    && !visit.unrendered_in_details;
+                if visit.root
+                    || is_item
+                    || style.position == Some(taffy::Position::Absolute)
+                    || style.float.is_some()
+                {
+                    crate::blockify_outer_display(style);
+                }
+                result.insert(id, (style.display == crate::Display::None, style.visibility_hidden));
+                let next_parent_is_item_container = if !style.display_contents {
+                    style.display == crate::Display::Grid
+                        || (style.display == crate::Display::Flex && !style.internal_flex_container)
+                } else {
+                    visit.parent_is_item_container
+                };
+
+                let children = tree.children(id);
+                if !children.is_empty() {
+                    let closed_details = tree.with_node(id, is_closed_html_details).unwrap_or(false);
+                    let rendered = if closed_details {
+                        Some(rendered_children(tree, id))
+                    } else {
+                        None
+                    };
+                    for &child in children.iter().rev() {
+                        let child_unrendered = rendered
+                            .as_ref()
+                            .is_some_and(|list| !list.contains(&child));
+                        work.push(Work::Enter(Visit {
+                            id: child,
+                            props: next_props.clone(),
+                            cell_padding: next_padding,
+                            dark: next_dark,
+                            color,
+                            pointer_events,
+                            visibility_hidden,
+                            ancestor_display_none,
+                            parent_is_item_container: next_parent_is_item_container,
+                            root: false,
+                            unrendered_in_details: child_unrendered,
+                        }));
+                    }
+                }
+            }
+        }
     }
     Some(result)
 }
@@ -5932,7 +6234,7 @@ fn layout_dom_once(
     // The leaf context is the index of a cosmic-text inline formatting
     // context in `engine`; leaves without text carry no context.
     let mut taffy_tree: TaffyTree<usize> = crate::new_taffy_tree();
-    let mut id_map: HashMap<taffy::NodeId, NodeId> = HashMap::new();
+    let mut id_map: HashMap<taffy::NodeId, NodeId> = HashMap::with_capacity(styles.len());
     let mut words: HashMap<taffy::NodeId, (NodeId, String)> = HashMap::new();
     let mut engine = make_text_engine(&styles, needs_emoji_font);
     let mut ifc_items = IfcRegistry::default();
@@ -6115,6 +6417,7 @@ fn layout_dom_once(
         // containing-block chain. Merely retaining `height:Percent` is not
         // sufficient: under an auto-height containing block it computes to
         // auto and must never become a post-layout percentage basis.
+<<<<<<< HEAD
         let mut definite_height_nodes = HashSet::new();
         // Only branching nodes need a copy of inherited strings and vectors.
         // Text/comment leaves have no style and no descendants to inherit it.
@@ -6132,6 +6435,9 @@ fn layout_dom_once(
                 queue.push((first, inh));
             }
         };
+=======
+        let mut definite_height_nodes = crate::fxhash::fx_hash_set_with_capacity(styles.len() / 4);
+>>>>>>> 1ddc9b50 (perf(render): speed up CSS cascade, hit-testing, layout, and paint rasterization)
         let mut queue = vec![(root_id, root_inh)];
         while let Some((id, mut inh)) = queue.pop() {
             // Default the child containing-block width to this element's own
@@ -8591,7 +8897,7 @@ fn layout_dom_once(
     }
     sync_positioned_pseudo_percentage_padding(&rects, &mut styles);
 
-    let mut clip_rects = HashMap::new();
+    let mut clip_rects = HashMap::with_capacity(rects.len());
     let mut translates = HashMap::new();
     let mut transforms = HashMap::new();
     if let Some(root_id) = root {
@@ -8786,6 +9092,8 @@ fn layout_dom_once(
         .collect();
 
     ifc_items.collapsed.finish(&rects);
+    let subtree_bounds =
+        compute_hit_subtree_bounds(tree, &rects, &styles, &translates, &transforms);
     (
         DomLayout {
             collapsed: ifc_items.collapsed,
@@ -8815,6 +9123,7 @@ fn layout_dom_once(
             #[cfg(feature = "paint")]
             word_ifc_items: ifc_items.word_items,
             generated_boxes,
+            subtree_bounds,
         },
         signature,
         query_stats,
@@ -14530,6 +14839,78 @@ fn is_in_flow_grid_item(
     }
 }
 
+#[inline(never)]
+fn normalize_container_children(
+    tree: &DomTree,
+    style: &crate::LayoutStyle,
+    styles: &HashMap<NodeId, crate::LayoutStyle>,
+    has_inline_ish_content: bool,
+    dom_children: &mut Vec<NodeId>,
+) {
+    if style.display == crate::Display::Block || style.internal_flex_container {
+        let needs_flatten = dom_children.iter().any(|cid| {
+            styles.get(cid).is_some_and(|s| {
+                s.display == crate::Display::Inline && !s.is_inline_block && !s.display_contents
+            })
+        });
+        if needs_flatten {
+            let mut flattened = Vec::with_capacity(dom_children.len());
+            flatten_boxless_inline_children(tree, dom_children, styles, &mut flattened);
+            *dom_children = flattened;
+        }
+    }
+    let internal_mixed_block_flow = style.internal_flex_container
+        && dom_children
+            .iter()
+            .any(|cid| styles.get(cid).map_or(false, is_in_flow_block_level));
+    if matches!(style.display, crate::Display::Flex | crate::Display::Grid)
+        && !internal_mixed_block_flow
+    {
+        let has_contents = dom_children
+            .iter()
+            .any(|cid| styles.get(cid).is_some_and(|s| s.display_contents));
+        if has_contents {
+            let mut flat = Vec::with_capacity(dom_children.len());
+            flatten_contents_children(tree, dom_children, styles, &mut flat);
+            *dom_children = flat;
+        }
+        dom_children.retain(|&cid| {
+            tree.with_node(cid, |n| match &n.data {
+                obscura_dom::NodeData::Element { .. } => true,
+                obscura_dom::NodeData::Text { contents } => !contents.trim().is_empty(),
+                _ => false,
+            })
+            .unwrap_or(false)
+        });
+        if dom_children
+            .iter()
+            .any(|cid| styles.get(cid).is_some_and(|style| style.order != 0))
+        {
+            dom_children.sort_by_key(|cid| styles.get(cid).map(|style| style.order).unwrap_or(0));
+        }
+    } else if style.display == crate::Display::Block
+        || (style.display == crate::Display::Inline
+            && style.is_inline_block
+            && !has_inline_ish_content)
+    {
+        if !has_inline_ish_content {
+            dom_children.retain(|&cid| {
+                tree.with_node(cid, |node| match &node.data {
+                    obscura_dom::NodeData::Element { .. } => true,
+                    obscura_dom::NodeData::Text { contents } => !contents.trim().is_empty(),
+                    _ => false,
+                })
+                .unwrap_or(false)
+            });
+        }
+        for child in dom_children.iter_mut() {
+            if let Some(float) = inline_wrapper_float(tree, *child, styles) {
+                *child = float;
+            }
+        }
+    }
+}
+
 fn build(
     tree: &DomTree,
     id: NodeId,
@@ -14984,77 +15365,7 @@ fn build(
         || has_in_flow_generated_pseudo(style.after_pseudo.as_deref());
 
     let mut dom_children = rendered_children(tree, id);
-    // A boxless inline wrapper is transparent to our approximated box tree.
-    // Flatten it before deciding whether this block has mixed inline/block
-    // content, not only later while building children. Otherwise
-    // `<pre><code><span style="display:block">…` looks like one inline child
-    // during classification, is promoted to a flex row, and only then exposes
-    // the block spans—too late, so every line lands side by side. Real engines
-    // split the inline around those blocks and make the blocks siblings in the
-    // containing block formatting context.
-    if style.display == crate::Display::Block || style.internal_flex_container {
-        let mut flattened = Vec::new();
-        flatten_boxless_inline_children(tree, &dom_children, styles, &mut flattened);
-        dom_children = flattened;
-    }
-    let internal_mixed_block_flow = style.internal_flex_container
-        && dom_children
-            .iter()
-            .any(|cid| styles.get(cid).map_or(false, is_in_flow_block_level));
-    // In flex and grid formatting contexts, collapsible whitespace-only text
-    // between items does not generate an anonymous item. Taffy places each
-    // stray whitespace leaf in the item sequence, shifting every real child.
-    // This is especially visible in pretty-printed HTML: indentation before a
-    // flex child becomes several pixels of unexplained leading space.
-    //
-    // Flatten display:contents first because its children participate as direct
-    // flex/grid items. Otherwise formatting whitespace inside the transparent
-    // wrapper would survive this filter and become an item in `build_any`.
-    if matches!(style.display, crate::Display::Flex | crate::Display::Grid)
-        && !internal_mixed_block_flow
-    {
-        let mut flat = Vec::new();
-        flatten_contents_children(tree, &dom_children, styles, &mut flat);
-        dom_children = flat;
-        dom_children.retain(|&cid| {
-            tree.borrow_node(cid).map_or(false, |n| n.is_element())
-                || !tree.text_content(cid).trim_ascii().is_empty()
-        });
-        // Flex and grid placement consume the order-modified document order.
-        // Rust's stable sort preserves source order for equal values, exactly
-        // the CSS tie-break. Taffy has no CSS `order` style field, so feeding
-        // it the correctly ordered item sequence is the missing translation.
-        dom_children.sort_by_key(|cid| styles.get(cid).map(|style| style.order).unwrap_or(0));
-    } else if style.display == crate::Display::Block
-        || (style.display == crate::Display::Inline && style.is_inline_block && !has_inline_ish_content)
-    {
-        // An inline-block's inner display is flow-root, so the same applies
-        // to formatting whitespace around its block children.
-        //
-        // Formatting whitespace between block lines does not generate an
-        // inline line box. Keeping a zero-height taffy leaf here still breaks
-        // sibling margin adjacency, turning `margin-bottom:30px` followed by
-        // `margin-top:40px` into 70px instead of the collapsed 40px. Preserve
-        // whitespace only when this parent actually has inline content, where
-        // the inter-element space belongs to the inline formatting context.
-        if !has_inline_ish_content {
-            dom_children.retain(|&cid| {
-                tree.with_node(cid, |node| node.is_element()).unwrap_or(false)
-                    || !tree.text_content(cid).trim_ascii().is_empty()
-            });
-        }
-        // A float nested directly in a transparent inline wrapper (the common
-        // `<a><img style="float:left"></a>` logo pattern) belongs to the
-        // ancestor block formatting context. Gecko reparents that out-of-flow
-        // frame to the BFC and leaves only a placeholder in the inline. Expose
-        // the same item to our float-band builder instead of charging the
-        // wrapper a full normal-flow row.
-        for child in &mut dom_children {
-            if let Some(float) = inline_wrapper_float(tree, *child, styles) {
-                *child = float;
-            }
-        }
-    }
+    normalize_container_children(tree, style, styles, has_inline_ish_content, &mut dom_children);
     // Main-axis auto margins absorb positive free space before
     // `justify-content` is applied. Taffy 0.12 currently applies both: it
     // end-justifies the items and then adds the auto-margin space again,
@@ -26721,5 +27032,40 @@ mod tests {
         let style = &laid.styles[&tree.get_element_by_id("plain").unwrap()];
         assert_eq!(style.display, crate::Display::Inline);
         assert!(style.is_inline_block);
+    }
+
+    #[test]
+    fn hit_test_point_pruning_preserves_overflow_visible_absolute_and_visibility_overrides() {
+        let html = r#"<!doctype html>
+            <style>
+              body { margin: 0; }
+              #host { position: relative; width: 40px; height: 40px; overflow: visible; }
+              #abs-child { position: absolute; left: 200px; top: 150px; width: 60px; height: 30px; }
+              #hidden-parent { visibility: hidden; width: 100px; height: 40px; }
+              #visible-child { visibility: visible; width: 50px; height: 20px; }
+              #pe-none { pointer-events: none; width: 100px; height: 40px; }
+              #pe-auto { pointer-events: auto; width: 50px; height: 20px; }
+            </style>
+            <div id="host"><div id="abs-child"></div></div>
+            <div id="hidden-parent"><div id="visible-child"></div></div>
+            <div id="pe-none"><div id="pe-auto"></div></div>"#;
+        let tree = parse_html(html);
+        let laid = layout_dom(&tree, (800.0, 600.0));
+
+        let abs = tree.get_element_by_id("abs-child").unwrap();
+        let vis = tree.get_element_by_id("visible-child").unwrap();
+        let pe = tree.get_element_by_id("pe-auto").unwrap();
+
+        assert_eq!(laid.hit_test_point(&tree, 210.0, 160.0), Some(abs));
+        let vis_rect = laid.viewport_rect(vis).unwrap();
+        assert_eq!(
+            laid.hit_test_point(&tree, vis_rect.x + 5.0, vis_rect.y + 5.0),
+            Some(vis)
+        );
+        let pe_rect = laid.viewport_rect(pe).unwrap();
+        assert_eq!(
+            laid.hit_test_point(&tree, pe_rect.x + 5.0, pe_rect.y + 5.0),
+            Some(pe)
+        );
     }
 }
