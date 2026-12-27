@@ -11,10 +11,13 @@ default = []
 # fetch()/XHR be routed through it so JS-level requests carry the same Chrome
 # TLS fingerprint and client hints as stealth navigation.
 stealth = ["obscura-net/stealth"]
+# Pure Taffy layout geometry (getBoundingClientRect, elementFromPoint) without
+# pulling in pixel rasterization, fonts, images, or ureq (`obscura-render/paint`).
+layout = ["dep:obscura-render"]
 # Builds the obscura-render layout layer and exposes real box geometry to JS
 # (getBoundingClientRect, elementFromPoint, offset*), and with paint enabled,
 # rasterizes screenshots. Off by default so the scraping build stays lean.
-render = ["dep:obscura-render", "obscura-render/paint"]
+render = ["layout", "obscura-render/paint"]
 # Experimental WebGL1; runtime activation also requires OBSCURA_WEBGL_ENABLE=1.
 native-webgl = ["render", "dep:obscura-webgl"]
 

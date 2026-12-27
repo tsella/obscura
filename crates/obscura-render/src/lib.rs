@@ -11,7 +11,44 @@
 //! node. Later phases build the `LayoutNode` tree from the live DOM + computed
 //! styles, feed geometry back to JS, and add text + paint.
 
+use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 use taffy::prelude::*;
+
+static DIRECT_NETWORK_DISABLED: AtomicBool = AtomicBool::new(false);
+
+/// Explicitly disable standalone unproxied HTTP fetching inside `obscura-render`
+/// (used when a browser context routes traffic through a proxy or sandboxed
+/// coordinator egress proxy so raw host/VM IPs can never leak).
+pub fn set_direct_network_disabled(disabled: bool) {
+    DIRECT_NETWORK_DISABLED.store(disabled, AtomicOrdering::Relaxed);
+}
+
+fn env_var_is_non_empty(name: &str) -> bool {
+    std::env::var(name)
+        .ok()
+        .is_some_and(|v| !v.trim().is_empty())
+}
+
+fn env_var_is_truthy(name: &str) -> bool {
+    std::env::var(name).ok().is_some_and(|v| {
+        matches!(
+            v.trim().to_ascii_lowercase().as_str(),
+            "1" | "true" | "yes" | "on"
+        )
+    })
+}
+
+/// Returns `true` when standalone unproxied `ureq` image fetching must not run
+/// (explicitly disabled, `OBSCURA_NO_DIRECT_NETWORK=1`, or any proxy env set).
+pub fn direct_network_disabled() -> bool {
+    DIRECT_NETWORK_DISABLED.load(AtomicOrdering::Relaxed)
+        || env_var_is_truthy("OBSCURA_NO_DIRECT_NETWORK")
+        || env_var_is_non_empty("OBSCURA_PROXY")
+        || env_var_is_non_empty("HTTP_PROXY")
+        || env_var_is_non_empty("HTTPS_PROXY")
+        || env_var_is_non_empty("http_proxy")
+        || env_var_is_non_empty("https_proxy")
+}
 
 pub mod css;
 pub use css::{CssMediaType, Stylesheet, StylesheetCache};
@@ -3373,5 +3410,27 @@ mod tests {
         border_box.style.box_sizing = BoxSizing::BorderBox;
         let border_out = layout(&border_box, (1000.0, 800.0));
         assert_eq!(border_out.border_box.width, 100.0);
+    }
+
+    #[test]
+    fn layout_only_viewport_rect_and_hit_test_work_without_paint() {
+        let html = r#"<html><body style="margin:0">
+            <button id="btn" style="display:block;width:120px;height:40px;margin:10px">Book</button>
+        </body></html>"#;
+        let dom = obscura_dom::parse_html(html);
+        let btn = dom.query_selector("#btn").unwrap().expect("button node");
+        let laid = layout_dom(&dom, (800.0, 600.0));
+        let rect = laid.viewport_rect(btn).expect("button layout rect");
+        assert!((rect.width - 120.0).abs() < 1.0, "rect={rect:?}");
+        assert!((rect.height - 40.0).abs() < 1.0, "rect={rect:?}");
+        let hit = laid.hit_test_point(&dom, rect.x + rect.width / 2.0, rect.y + rect.height / 2.0);
+        assert_eq!(hit, Some(btn));
+    }
+
+    #[test]
+    fn direct_network_disabled_flag_toggles_cleanly() {
+        set_direct_network_disabled(true);
+        assert!(direct_network_disabled());
+        set_direct_network_disabled(false);
     }
 }

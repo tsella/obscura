@@ -406,6 +406,69 @@ pub struct DomLayout {
     pub(crate) generated_boxes: Vec<GeneratedBox>,
 }
 
+impl DomLayout {
+    /// Returns the transformed viewport-space border box for `id`, usable
+    /// without enabling the `paint` feature.
+    pub fn viewport_rect(&self, id: NodeId) -> Option<Rect> {
+        let base = *self.rects.get(&id)?;
+        if let Some(transform) = self.transforms.get(&id) {
+            return Some(transform.map_rect(base));
+        }
+        if let Some(&(dx, dy)) = self.translates.get(&id) {
+            return Some(Rect {
+                x: base.x + dx,
+                y: base.y + dy,
+                width: base.width,
+                height: base.height,
+            });
+        }
+        Some(base)
+    }
+
+    /// Returns whether `pointer-events: none` applies to `id` in layout style.
+    pub fn pointer_events_none(&self, id: NodeId) -> bool {
+        self.styles
+            .get(&id)
+            .is_some_and(|s| s.pointer_events_none == Some(true))
+    }
+
+    /// Pure-layout CSSOM hit test (no pixel paint required): returns the deepest
+    /// visible element whose viewport box contains `(x, y)` in reverse DOM paint
+    /// order, respecting `visibility: hidden` and `pointer-events: none`.
+    pub fn hit_test_point(&self, tree: &DomTree, x: f32, y: f32) -> Option<NodeId> {
+        fn walk(layout: &DomLayout, tree: &DomTree, id: NodeId, x: f32, y: f32) -> Option<NodeId> {
+            let children = tree.children(id);
+            for &child in children.iter().rev() {
+                if let Some(hit) = walk(layout, tree, child, x, y) {
+                    return Some(hit);
+                }
+            }
+            let node = tree.get_node(id)?;
+            if !matches!(node.data, obscura_dom::NodeData::Element { .. }) {
+                return None;
+            }
+            if let Some(style) = layout.styles.get(&id) {
+                if style.display == crate::Display::None
+                    || style.computed_visibility_hidden
+                    || style.pointer_events_none == Some(true)
+                {
+                    return None;
+                }
+            }
+            let rect = layout.viewport_rect(id)?;
+            if rect.width <= 0.0 || rect.height <= 0.0 {
+                return None;
+            }
+            if x >= rect.x && x < rect.x + rect.width && y >= rect.y && y < rect.y + rect.height {
+                Some(id)
+            } else {
+                None
+            }
+        }
+        walk(self, tree, tree.document(), x, y)
+    }
+}
+
 /// One connected element attribute mutation eligible for conservative
 /// retained-style invalidation. The planner distinguishes ordinary selector
 /// attributes from mapped presentation hints and attributes which can change

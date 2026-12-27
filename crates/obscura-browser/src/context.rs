@@ -183,6 +183,10 @@ impl BrowserContext {
             proxy_url.as_deref(),
             allow_private_network,
         );
+        #[cfg(feature = "layout")]
+        if proxy_url.is_some() {
+            obscura_render::set_direct_network_disabled(true);
+        }
         if stealth {
             client.block_trackers = true;
         }

@@ -9445,6 +9445,9 @@ fn split_css_top_level(value: &str, separator: char) -> Vec<&str> {
 /// the burst) came back blank, and the failure was cached permanently. The
 /// backoff both recovers them and paces the burst back under the limit.
 fn http_get_bytes(url: &str) -> Option<Vec<u8>> {
+    if crate::direct_network_disabled() {
+        return None;
+    }
     let mut backoff = std::time::Duration::from_millis(200);
     for attempt in 0..3 {
         // Advertise only formats that this build can decode. Content-negotiating

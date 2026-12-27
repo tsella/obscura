@@ -2038,6 +2038,7 @@ dependencies = [
  "obscura-dom",
  "obscura-js",
  "obscura-net",
+ "obscura-render",
  "obscura-ssrf",
  "serde",
  "serde_json",

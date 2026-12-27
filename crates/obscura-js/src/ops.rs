@@ -828,6 +828,10 @@ pub struct ObscuraState {
     pub scroll_generation: u64,
     #[cfg(feature = "render")]
     pub resolved_scroll: Option<(u64, obscura_render::ResolvedScrollState)>,
+    #[cfg(all(feature = "layout", not(feature = "render")))]
+    pub layout_viewport: (f32, f32),
+    #[cfg(all(feature = "layout", not(feature = "render")))]
+    pub cached_layout: Option<(u64, u64, obscura_render::DomLayout)>,
     /// Window-global import-map state shared by parser-discovered scripts,
     /// dynamically inserted import maps, and the module loader.
     pub(crate) import_map: Rc<RefCell<ImportMap>>,
@@ -1097,6 +1101,10 @@ impl ObscuraState {
             scroll_generation: 0,
             #[cfg(feature = "render")]
             resolved_scroll: None,
+            #[cfg(all(feature = "layout", not(feature = "render")))]
+            layout_viewport: (1280.0, 720.0),
+            #[cfg(all(feature = "layout", not(feature = "render")))]
+            cached_layout: None,
             import_map: Rc::new(RefCell::new(ImportMap::default())),
             already_started_scripts: RefCell::new(HashSet::new()),
             write_stream: RefCell::new(None),
@@ -11044,6 +11052,10 @@ pub fn build_extension() -> Extension {
     const WEBGL: &[OpDecl] = crate::runtime::native_canvas::declarations();
     #[cfg(not(all(feature = "native-webgl", target_os = "linux")))]
     const WEBGL: &[OpDecl] = &[];
+    #[cfg(all(feature = "layout", not(feature = "render")))]
+    const LAYOUT: &[OpDecl] = &[op_layout_geometry(), op_layout_hit_test()];
+    #[cfg(not(all(feature = "layout", not(feature = "render"))))]
+    const LAYOUT: &[OpDecl] = &[];
     // bootstrap.js probes with typeof before calling optional render ops.
     #[cfg(feature = "render")]
     const RENDER: &[OpDecl] = &[
@@ -11088,8 +11100,8 @@ pub fn build_extension() -> Extension {
     // Concatenate at compile time, preserving feature-dependent registration
     // order and keeping op_frame_preload_scripts last for every build.
     const OPS: &[OpDecl] = &{
-        let mut ops = [op_frame_preload_scripts(); BASE.len() + WEBGL.len() + RENDER.len() + 1];
-        let tables = [BASE, WEBGL, RENDER];
+        let mut ops = [op_frame_preload_scripts(); BASE.len() + WEBGL.len() + LAYOUT.len() + RENDER.len() + 1];
+        let tables = [BASE, WEBGL, LAYOUT, RENDER];
         let (mut table, mut next) = (0, 0);
         while table < tables.len() {
             let mut index = 0;
@@ -12154,7 +12166,7 @@ fn clamp_scroll_offset_for_consumer(
 
 /// Appends `value` as a JSON number, or `null` when JSON cannot represent it,
 /// which is what `serde_json` writes for a non-finite float.
-#[cfg(feature = "render")]
+#[cfg(feature = "layout")]
 fn push_json_number(out: &mut String, value: f32) {
     use std::fmt::Write as _;
     if value.is_finite() {
@@ -12437,6 +12449,94 @@ fn op_layout_offset(state: &OpState, nid: u32, parent: u32, body: bool, horizont
         }
     }
     f64::from(offset)
+}
+
+#[cfg(all(feature = "layout", not(feature = "render")))]
+fn ensure_layout_only(gs: &mut ObscuraState) -> Option<&obscura_render::DomLayout> {
+    let key = (gs.document_generation, gs.activity_generation);
+    let stale = match gs.cached_layout.as_ref() {
+        Some((doc_gen, act_gen, _)) => (*doc_gen, *act_gen) != key,
+        None => true,
+    };
+    if stale {
+        let dom = gs.dom.as_ref()?;
+        let layout = obscura_render::layout_dom(dom, gs.layout_viewport);
+        gs.cached_layout = Some((key.0, key.1, layout));
+    }
+    gs.cached_layout.as_ref().map(|(_, _, l)| l)
+}
+
+#[cfg(all(feature = "layout", not(feature = "render")))]
+#[op2]
+#[string]
+fn op_layout_geometry(state: &OpState, #[string] nid_str: String, frame_id: u32) -> String {
+    let shared = frame_state(state, frame_id);
+    let nid: u32 = nid_str.parse().unwrap_or(0);
+    let nid = obscura_dom::tree::NodeId::new(nid);
+    let mut gs = shared.borrow_mut();
+    let Some(layout) = ensure_layout_only(&mut gs) else {
+        return String::new();
+    };
+    let Some(rect) = layout.viewport_rect(nid) else {
+        return String::new();
+    };
+    let pointer_events_none = layout.pointer_events_none(nid);
+    let mut json = String::with_capacity(192);
+    json.push_str("{\"x\":");
+    push_json_number(&mut json, rect.x);
+    json.push_str(",\"y\":");
+    push_json_number(&mut json, rect.y);
+    json.push_str(",\"width\":");
+    push_json_number(&mut json, rect.width);
+    json.push_str(",\"height\":");
+    push_json_number(&mut json, rect.height);
+    json.push_str(",\"clientWidth\":");
+    push_json_number(&mut json, rect.width);
+    json.push_str(",\"clientHeight\":");
+    push_json_number(&mut json, rect.height);
+    json.push_str(",\"clientRects\":[{\"x\":");
+    push_json_number(&mut json, rect.x);
+    json.push_str(",\"y\":");
+    push_json_number(&mut json, rect.y);
+    json.push_str(",\"width\":");
+    push_json_number(&mut json, rect.width);
+    json.push_str(",\"height\":");
+    push_json_number(&mut json, rect.height);
+    json.push_str("}],\"viewportFixed\":false");
+    json.push_str(if pointer_events_none {
+        ",\"pointerEventsNone\":true}"
+    } else {
+        ",\"pointerEventsNone\":false}"
+    });
+    json
+}
+
+#[cfg(all(feature = "layout", not(feature = "render")))]
+#[op2(fast)]
+fn op_layout_hit_test(state: &OpState, x: f64, y: f64, frame_id: u32) -> i32 {
+    let shared = frame_state(state, frame_id);
+    let mut gs = shared.borrow_mut();
+    let key = (gs.document_generation, gs.activity_generation);
+    let stale = match gs.cached_layout.as_ref() {
+        Some((doc_gen, act_gen, _)) => (*doc_gen, *act_gen) != key,
+        None => true,
+    };
+    if stale {
+        let Some(dom) = gs.dom.as_ref() else {
+            return -1;
+        };
+        let layout = obscura_render::layout_dom(dom, gs.layout_viewport);
+        gs.cached_layout = Some((key.0, key.1, layout));
+    }
+    let Some(dom) = gs.dom.as_ref() else {
+        return -1;
+    };
+    let Some((_, _, layout)) = gs.cached_layout.as_ref() else {
+        return -1;
+    };
+    layout
+        .hit_test_point(dom, x as f32, y as f32)
+        .map_or(-1, |id| id.index() as i32)
 }
 
 /// Renderer-backed CSSOM hit test. Returns the native node id or -1 when the
