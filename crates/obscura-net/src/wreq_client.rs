@@ -42,6 +42,8 @@ use crate::cookies::{CookieJar, SameSiteContext};
 impl wreq::dns::Resolve for SsrfGuardResolver {
     fn resolve(&self, name: wreq::dns::Name) -> wreq::dns::Resolving {
         let allow = self.allow_private || env_allows_private_network();
+        let allow_loopback_proxy = self.allow_loopback_proxy;
+        let proxy_host = self.proxy_host.clone();
         let host = name.as_str().to_string();
         Box::pin(async move {
             let addrs: Vec<std::net::SocketAddr> = tokio::net::lookup_host((host.as_str(), 0))
@@ -49,12 +51,20 @@ impl wreq::dns::Resolve for SsrfGuardResolver {
                 .map_err(|e| -> Box<dyn Error + Send + Sync> { Box::new(e) })?
                 .collect();
             if !allow {
-                if let Some(bad) = addrs.iter().find(|sa| is_forbidden_ip(sa.ip())) {
-                    return Err(ObscuraNetError::Blocked(format!(
-                        "SSRF blocked: '{}' resolves to forbidden address {}",
-                        host,
-                        bad.ip()
-                    )).into());
+                let guard = SsrfGuardResolver::with_loopback_proxy(
+                    false,
+                    allow_loopback_proxy,
+                    proxy_host,
+                );
+                if !guard.is_allowed_loopback_proxy_addrs(&host, &addrs) {
+                    if let Some(bad) = addrs.iter().find(|sa| is_forbidden_ip(sa.ip())) {
+                        return Err(ObscuraNetError::Blocked(format!(
+                            "SSRF blocked: '{}' resolves to forbidden address {}",
+                            host,
+                            bad.ip()
+                        ))
+                        .into());
+                    }
                 }
             }
             let iter: wreq::dns::Addrs = Box::new(addrs.into_iter());
@@ -193,6 +203,7 @@ async fn send_get_with_connection_reset_retry(
 pub struct StealthHttpClient {
     client: Result<wreq::Client, ObscuraNetError>,
     allow_private_network: bool,
+    allow_loopback_proxy: bool,
     /// Lets `fetch_file_url` read local files. Off by default.
     pub allow_file_access: bool,
     pub block_trackers: bool,
@@ -239,9 +250,33 @@ impl StealthHttpClient {
         allow_private_network: bool,
         platform: StealthPlatform,
     ) -> Self {
-        Self {
-            client: Self::build_client(proxy_url, allow_private_network, platform),
+        Self::with_proxy_platform_and_loopback_proxy(
+            cookie_jar,
+            proxy_url,
             allow_private_network,
+            false,
+            platform,
+        )
+    }
+
+    /// Builds the client with optional loopback-proxy allowlisting while keeping
+    /// target SSRF validation active.
+    pub fn with_proxy_platform_and_loopback_proxy(
+        cookie_jar: Arc<CookieJar>,
+        proxy_url: Option<&str>,
+        allow_private_network: bool,
+        allow_loopback_proxy: bool,
+        platform: StealthPlatform,
+    ) -> Self {
+        Self {
+            client: Self::build_client(
+                proxy_url,
+                allow_private_network,
+                allow_loopback_proxy,
+                platform,
+            ),
+            allow_private_network,
+            allow_loopback_proxy,
             allow_file_access: false,
             block_trackers: tracker_blocking_enabled(
                 std::env::var("OBSCURA_BLOCK_TRACKERS").ok().as_deref(),
@@ -255,9 +290,14 @@ impl StealthHttpClient {
         }
     }
 
+    pub fn allow_loopback_proxy(&self) -> bool {
+        self.allow_loopback_proxy
+    }
+
     fn build_client(
         proxy_url: Option<&str>,
         allow_private_network: bool,
+        allow_loopback_proxy: bool,
         platform: StealthPlatform,
     ) -> Result<wreq::Client, ObscuraNetError> {
         let proxy = proxy_url.map(crate::client::stealth_proxy).transpose()?;
@@ -281,7 +321,11 @@ impl StealthHttpClient {
             // IP. Use the same opt-in as the `validate_url` calls below so
             // `--allow-private-network` reaches this transport (#793); the
             // resolver still honours OBSCURA_ALLOW_PRIVATE_NETWORK on its own.
-            .dns_resolver(Arc::new(SsrfGuardResolver::new(allow_private_network)))
+            .dns_resolver(Arc::new(SsrfGuardResolver::with_loopback_proxy(
+                allow_private_network,
+                allow_loopback_proxy,
+                crate::client::proxy_host_from_url(proxy_url),
+            )))
             .redirect(wreq::redirect::Policy::none());
 
         // Honor SSL_CERT_FILE / SSL_CERT_DIR in the stealth client too.
@@ -516,6 +560,12 @@ impl StealthHttpClient {
                 method: method.to_string(),
                 headers: effective_headers.clone(),
                 resource_type: request.resource_type,
+                post_data: body.as_deref().and_then(|b| {
+                    crate::client::bounded_utf8_post_data(
+                        b,
+                        crate::client::MAX_CAPTURED_POST_DATA_BYTES,
+                    )
+                }),
             };
 
             if let Some(bytes) = &body {

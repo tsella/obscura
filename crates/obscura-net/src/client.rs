@@ -206,12 +206,45 @@ pub(crate) fn merge_response_header(map: &mut HashMap<String, String>, name: Str
         .or_insert(value);
 }
 
+/// Maximum UTF-8 bytes captured for `RequestInfo::post_data` (64 KiB).
+pub const MAX_CAPTURED_POST_DATA_BYTES: usize = 64 * 1024;
+
+/// Default maximum body bytes copied into `on_response` callbacks when
+/// [`ResponseCapturePolicy::default_text_and_api`] is active (256 KiB).
+pub const DEFAULT_CAPTURE_MAX_BODY_BYTES: usize = 256 * 1024;
+
+/// Decode up to `max_bytes` of a request body as valid UTF-8, truncating cleanly
+/// at a UTF-8 char boundary. Returns `None` for empty or non-UTF-8/binary payloads.
+pub fn bounded_utf8_post_data(bytes: &[u8], max_bytes: usize) -> Option<String> {
+    if bytes.is_empty() || max_bytes == 0 {
+        return None;
+    }
+    let slice = &bytes[..bytes.len().min(max_bytes)];
+    match std::str::from_utf8(slice) {
+        Ok(valid) => (!valid.is_empty()).then(|| valid.to_string()),
+        Err(err) => {
+            if err.error_len().is_some() {
+                return None;
+            }
+            let valid_up_to = err.valid_up_to();
+            if valid_up_to == 0 {
+                return None;
+            }
+            std::str::from_utf8(&slice[..valid_up_to])
+                .ok()
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct RequestInfo {
     pub url: Url,
     pub method: String,
     pub headers: HashMap<String, String>,
     pub resource_type: ResourceType,
+    pub post_data: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, Hash, PartialEq, Eq)]
@@ -575,6 +608,82 @@ pub(crate) fn request_referrer(source: Option<&Url>, target: &Url) -> Option<Str
 pub type RequestCallback = Arc<dyn Fn(&RequestInfo) + Send + Sync>;
 pub type ResponseCallback = Arc<dyn Fn(&RequestInfo, &Response) + Send + Sync>;
 
+/// Bounds response bodies delivered to passive `on_response` callbacks so
+/// binary media blobs (images, videos, fonts) are never cloned into memory.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResponseCapturePolicy {
+    pub max_body_bytes: usize,
+    pub allowed_mime_prefixes: Vec<String>,
+}
+
+impl ResponseCapturePolicy {
+    pub fn new(max_body_bytes: usize, allowed_mime_prefixes: Vec<String>) -> Self {
+        Self {
+            max_body_bytes,
+            allowed_mime_prefixes,
+        }
+    }
+
+    /// Captures bounded API/text/HTML/XML bodies (256 KiB max) and strips binary media blobs.
+    pub fn default_text_and_api() -> Self {
+        Self {
+            max_body_bytes: DEFAULT_CAPTURE_MAX_BODY_BYTES,
+            allowed_mime_prefixes: vec![
+                "application/json".to_string(),
+                "application/graphql".to_string(),
+                "application/problem+json".to_string(),
+                "application/vnd.api+json".to_string(),
+                "text/plain".to_string(),
+                "text/html".to_string(),
+                "application/xml".to_string(),
+                "text/xml".to_string(),
+            ],
+        }
+    }
+
+    /// Returns true if `content_type` matches any configured MIME prefix (case-insensitive).
+    pub fn allows_mime(&self, content_type: Option<&str>) -> bool {
+        let Some(raw) = content_type else {
+            return false;
+        };
+        let mime = raw
+            .split(';')
+            .next()
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase();
+        if mime.is_empty() {
+            return false;
+        }
+        self.allowed_mime_prefixes
+            .iter()
+            .any(|prefix| mime.starts_with(&prefix.to_ascii_lowercase()))
+    }
+
+    /// Produces a bounded copy of `resp` for passive observers without cloning
+    /// disallowed MIME bodies or bytes beyond `max_body_bytes`.
+    pub fn filter_response(&self, resp: &Response) -> Response {
+        let body = if self.allows_mime(resp.content_type()) && self.max_body_bytes > 0 {
+            let cap = resp.body.len().min(self.max_body_bytes);
+            resp.body[..cap].to_vec()
+        } else {
+            Vec::new()
+        };
+        Response {
+            url: resp.url.clone(),
+            status: resp.status,
+            headers: resp.headers.clone(),
+            body,
+            redirected_from: resp.redirected_from.clone(),
+        }
+    }
+}
+
+enum PendingCallbackOp<T> {
+    Add(u64, T),
+    Remove(u64),
+}
+
 /// Page-scoped store for the passive on_request/on_response callbacks (issue
 /// #408). Each `Page` owns one, so a callback never fires for another page's
 /// requests and dies with its page. The HTTP client itself stays
@@ -583,6 +692,9 @@ pub type ResponseCallback = Arc<dyn Fn(&RequestInfo, &Response) + Send + Sync>;
 pub struct CallbackRegistry {
     on_request: RwLock<Vec<(u64, RequestCallback)>>,
     on_response: RwLock<Vec<(u64, ResponseCallback)>>,
+    pending_request_ops: Mutex<Vec<PendingCallbackOp<RequestCallback>>>,
+    pending_response_ops: Mutex<Vec<PendingCallbackOp<ResponseCallback>>>,
+    capture_policy: std::sync::RwLock<Option<ResponseCapturePolicy>>,
     id_counter: std::sync::atomic::AtomicU64,
 }
 
@@ -591,6 +703,9 @@ impl CallbackRegistry {
         CallbackRegistry {
             on_request: RwLock::new(Vec::new()),
             on_response: RwLock::new(Vec::new()),
+            pending_request_ops: Mutex::new(Vec::new()),
+            pending_response_ops: Mutex::new(Vec::new()),
+            capture_policy: std::sync::RwLock::new(None),
             id_counter: std::sync::atomic::AtomicU64::new(1),
         }
     }
@@ -600,14 +715,69 @@ impl CallbackRegistry {
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
     }
 
+    fn apply_pending<T>(list: &mut Vec<(u64, T)>, pending: &Mutex<Vec<PendingCallbackOp<T>>>) {
+        let ops: Vec<PendingCallbackOp<T>> = {
+            let mut q = pending.lock().unwrap_or_else(|e| e.into_inner());
+            std::mem::take(&mut *q)
+        };
+        for op in ops {
+            match op {
+                PendingCallbackOp::Add(id, cb) => list.push((id, cb)),
+                PendingCallbackOp::Remove(id) => list.retain(|(cid, _)| *cid != id),
+            }
+        }
+    }
+
+    fn has_pending<T>(pending: &Mutex<Vec<PendingCallbackOp<T>>>) -> bool {
+        !pending.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
+    }
+
+    async fn flush_request_ops(&self) {
+        if Self::has_pending(&self.pending_request_ops) {
+            let mut list = self.on_request.write().await;
+            Self::apply_pending(&mut list, &self.pending_request_ops);
+        }
+    }
+
+    async fn flush_response_ops(&self) {
+        if Self::has_pending(&self.pending_response_ops) {
+            let mut list = self.on_response.write().await;
+            Self::apply_pending(&mut list, &self.pending_response_ops);
+        }
+    }
+
+    /// Configure an optional [`ResponseCapturePolicy`] applied before invoking
+    /// `on_response` observers.
+    pub fn set_response_capture_policy(&self, policy: Option<ResponseCapturePolicy>) {
+        let mut guard = self
+            .capture_policy
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        *guard = policy;
+    }
+
+    /// Returns the active [`ResponseCapturePolicy`], if configured.
+    pub fn response_capture_policy(&self) -> Option<ResponseCapturePolicy> {
+        self.capture_policy
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
     /// Register a request callback; the returned id detaches it via
-    /// `remove_request`. Sync like the pre-registry push path: registration
-    /// happens from `Page` setup where no reader holds the lock, so
-    /// `try_write` cannot fail there.
+    /// `remove_request`. Never drops registrations under lock contention: if
+    /// an async reader currently holds the lock, the registration is queued and
+    /// applied before the next dispatch.
     pub fn add_request(&self, cb: RequestCallback) -> u64 {
         let id = self.next_id();
         if let Ok(mut v) = self.on_request.try_write() {
+            Self::apply_pending(&mut v, &self.pending_request_ops);
             v.push((id, cb));
+        } else {
+            self.pending_request_ops
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(PendingCallbackOp::Add(id, cb));
         }
         id
     }
@@ -616,21 +786,34 @@ impl CallbackRegistry {
     pub fn add_response(&self, cb: ResponseCallback) -> u64 {
         let id = self.next_id();
         if let Ok(mut v) = self.on_response.try_write() {
+            Self::apply_pending(&mut v, &self.pending_response_ops);
             v.push((id, cb));
+        } else {
+            self.pending_response_ops
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(PendingCallbackOp::Add(id, cb));
         }
         id
     }
 
     /// Detach a request callback. Returns true when the id was found and
-    /// removed, so a double detach is a visible no-op.
+    /// removed immediately, or queued for removal under lock contention.
     pub fn remove_request(&self, id: u64) -> bool {
         match self.on_request.try_write() {
             Ok(mut v) => {
+                Self::apply_pending(&mut v, &self.pending_request_ops);
                 let before = v.len();
                 v.retain(|(cid, _)| *cid != id);
                 v.len() != before
             }
-            Err(_) => false,
+            Err(_) => {
+                self.pending_request_ops
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .push(PendingCallbackOp::Remove(id));
+                true
+            }
         }
     }
 
@@ -638,34 +821,48 @@ impl CallbackRegistry {
     pub fn remove_response(&self, id: u64) -> bool {
         match self.on_response.try_write() {
             Ok(mut v) => {
+                Self::apply_pending(&mut v, &self.pending_response_ops);
                 let before = v.len();
                 v.retain(|(cid, _)| *cid != id);
                 v.len() != before
             }
-            Err(_) => false,
+            Err(_) => {
+                self.pending_response_ops
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .push(PendingCallbackOp::Remove(id));
+                true
+            }
         }
     }
 
     /// True when at least one request callback is registered. Lets fire sites
     /// skip building a `RequestInfo` when nobody listens.
     pub async fn has_request_callbacks(&self) -> bool {
+        self.flush_request_ops().await;
         !self.on_request.read().await.is_empty()
     }
 
     /// True when at least one response callback is registered.
     pub async fn has_response_callbacks(&self) -> bool {
+        self.flush_response_ops().await;
         !self.on_response.read().await.is_empty()
     }
 
     pub async fn fire_request(&self, info: &RequestInfo) {
+        self.flush_request_ops().await;
         for (_, cb) in self.on_request.read().await.iter() {
             cb(info);
         }
     }
 
     pub async fn fire_response(&self, info: &RequestInfo, resp: &Response) {
+        self.flush_response_ops().await;
+        let policy = self.response_capture_policy();
+        let filtered = policy.as_ref().map(|p| p.filter_response(resp));
+        let delivered = filtered.as_ref().unwrap_or(resp);
         for (_, cb) in self.on_response.read().await.iter() {
-            cb(info, resp);
+            cb(info, delivered);
         }
     }
 }
@@ -691,17 +888,58 @@ pub use obscura_ssrf::{env_allows_private_network, is_forbidden_ip};
 /// guard away for a better TLS fingerprint.
 pub struct SsrfGuardResolver {
     pub(crate) allow_private: bool,
+    pub(crate) allow_loopback_proxy: bool,
+    pub(crate) proxy_host: Option<String>,
 }
 
 impl SsrfGuardResolver {
     pub fn new(allow_private: bool) -> Self {
-        Self { allow_private }
+        Self {
+            allow_private,
+            allow_loopback_proxy: false,
+            proxy_host: None,
+        }
     }
+
+    /// Construct a resolver that permits loopback-only resolution strictly for
+    /// a configured local proxy host without disabling SSRF validation for any
+    /// target host.
+    pub fn with_loopback_proxy(
+        allow_private: bool,
+        allow_loopback_proxy: bool,
+        proxy_host: Option<String>,
+    ) -> Self {
+        Self {
+            allow_private,
+            allow_loopback_proxy,
+            proxy_host,
+        }
+    }
+
+    pub(crate) fn is_allowed_loopback_proxy_addrs(&self, host: &str, addrs: &[SocketAddr]) -> bool {
+        if !self.allow_loopback_proxy {
+            return false;
+        }
+        let Some(ref proxy_host) = self.proxy_host else {
+            return false;
+        };
+        proxy_host.eq_ignore_ascii_case(host)
+            && !addrs.is_empty()
+            && addrs.iter().all(|sa| sa.ip().is_loopback())
+    }
+}
+
+pub(crate) fn proxy_host_from_url(proxy_url: Option<&str>) -> Option<String> {
+    let raw = proxy_url?;
+    let parsed = Url::parse(raw).ok()?;
+    parsed.host_str().map(|h| h.trim_matches(['[', ']']).to_string())
 }
 
 impl Resolve for SsrfGuardResolver {
     fn resolve(&self, name: Name) -> Resolving {
         let allow = self.allow_private || env_allows_private_network();
+        let allow_loopback_proxy = self.allow_loopback_proxy;
+        let proxy_host = self.proxy_host.clone();
         let host = name.as_str().to_string();
         Box::pin(async move {
             let addrs: Vec<SocketAddr> = tokio::net::lookup_host((host.as_str(), 0))
@@ -709,12 +947,20 @@ impl Resolve for SsrfGuardResolver {
                 .map_err(|e| -> Box<dyn std::error::Error + Send + Sync> { Box::new(e) })?
                 .collect();
             if !allow {
-                if let Some(bad) = addrs.iter().find(|sa| is_forbidden_ip(sa.ip())) {
-                    return Err(ObscuraNetError::Blocked(format!(
-                        "SSRF blocked: '{}' resolves to forbidden address {}",
-                        host,
-                        bad.ip()
-                    )).into());
+                let guard = SsrfGuardResolver::with_loopback_proxy(
+                    false,
+                    allow_loopback_proxy,
+                    proxy_host,
+                );
+                if !guard.is_allowed_loopback_proxy_addrs(&host, &addrs) {
+                    if let Some(bad) = addrs.iter().find(|sa| is_forbidden_ip(sa.ip())) {
+                        return Err(ObscuraNetError::Blocked(format!(
+                            "SSRF blocked: '{}' resolves to forbidden address {}",
+                            host,
+                            bad.ip()
+                        ))
+                        .into());
+                    }
                 }
             }
             let iter: Addrs = Box::new(addrs.into_iter());
@@ -966,6 +1212,9 @@ pub struct ObscuraHttpClient {
     /// through in addition to the `OBSCURA_ALLOW_PRIVATE_NETWORK` env var.
     /// Set via `--allow-private-network` on the CLI (issue #33).
     pub allow_private_network: bool,
+    /// When true, allows connecting to a configured loopback proxy (`127.0.0.1`
+    /// / `::1` / `localhost`) without disabling target SSRF validation.
+    pub allow_loopback_proxy: bool,
     /// Lets `fetch_file_url` read local files. Off by default. Atomic because
     /// `BrowserContext` flips it after the client is already shared.
     allow_file_access: AtomicBool,
@@ -1258,8 +1507,22 @@ impl ObscuraHttpClient {
             block_trackers: false,
             resource_loader: Mutex::new(ResourceLoaderState::default()),
             allow_private_network,
+            allow_loopback_proxy: false,
             allow_file_access: AtomicBool::new(false),
         }
+    }
+
+    pub fn with_allow_loopback_proxy(mut self, allow: bool) -> Self {
+        self.allow_loopback_proxy = allow;
+        self
+    }
+
+    pub fn set_allow_loopback_proxy(&mut self, allow: bool) {
+        self.allow_loopback_proxy = allow;
+    }
+
+    pub fn allow_loopback_proxy(&self) -> bool {
+        self.allow_loopback_proxy
     }
 
     pub fn allow_file_access(&self) -> bool {
@@ -1293,7 +1556,13 @@ impl ObscuraHttpClient {
                 // failing the response.
                 .http1_allow_obsolete_multiline_headers_in_responses(true)
                 // SSRF guard: reject hostnames that resolve to a private/loopback IP.
-                .dns_resolver(Arc::new(SsrfGuardResolver::new(self.allow_private_network)));
+                // When allow_loopback_proxy is enabled, only the configured loopback
+                // proxy host is permitted while target SSRF validation stays active.
+                .dns_resolver(Arc::new(SsrfGuardResolver::with_loopback_proxy(
+                    self.allow_private_network,
+                    self.allow_loopback_proxy,
+                    proxy_host_from_url(self.proxy_url.as_deref()),
+                )));
 
             if std::env::var_os("SSL_CERT_FILE").is_some()
                 || std::env::var_os("SSL_CERT_DIR").is_some()
@@ -1597,6 +1866,7 @@ impl ObscuraHttpClient {
             method: Method::GET.to_string(),
             headers: self.extra_headers.read().await.clone(),
             resource_type: request.resource_type,
+            post_data: None,
         };
         callbacks.fire_request(&request_info).await;
         callbacks.fire_response(&request_info, response).await;
@@ -1683,6 +1953,9 @@ impl ObscuraHttpClient {
                 method: method.to_string(),
                 headers: match request_headers.as_ref() { Some(headers) => headers.clone(), None => self.extra_headers.read().await.clone() },
                 resource_type: request.resource_type.clone(),
+                post_data: body
+                    .as_deref()
+                    .and_then(|b| bounded_utf8_post_data(b, MAX_CAPTURED_POST_DATA_BYTES)),
             };
 
             if let Some(interceptor) = self.interceptor.read().await.as_ref() {
@@ -3913,5 +4186,109 @@ mod proxy_validation_tests {
                 result = tokio::time::timeout(Duration::from_secs(2), requests) => result.unwrap(),
             }
         }
+    }
+
+    #[tokio::test]
+    async fn callback_registry_queues_registrations_under_lock_contention() {
+        let registry = CallbackRegistry::new();
+        let fired = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let fired_clone = fired.clone();
+
+        // Hold the async read lock so `try_write()` inside `add_request` fails.
+        let read_guard = registry.on_request.read().await;
+        let id = registry.add_request(Arc::new(move |_| {
+            fired_clone.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }));
+        drop(read_guard);
+
+        assert!(registry.has_request_callbacks().await);
+        let info = RequestInfo {
+            url: Url::parse("https://example.com/api").unwrap(),
+            method: "POST".to_string(),
+            headers: HashMap::new(),
+            resource_type: ResourceType::Fetch,
+            post_data: bounded_utf8_post_data(b"{\"ok\":true}", MAX_CAPTURED_POST_DATA_BYTES),
+        };
+        registry.fire_request(&info).await;
+        assert_eq!(fired.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+        let read_guard2 = registry.on_request.read().await;
+        assert!(registry.remove_request(id));
+        drop(read_guard2);
+        assert!(!registry.has_request_callbacks().await);
+    }
+
+    #[tokio::test]
+    async fn response_capture_policy_caps_allowed_mime_and_strips_binary_blobs() {
+        let registry = CallbackRegistry::new();
+        registry.set_response_capture_policy(Some(ResponseCapturePolicy::new(
+            16,
+            vec!["application/json".to_string(), "text/plain".to_string()],
+        )));
+        let captured = Arc::new(Mutex::new(Vec::<Vec<u8>>::new()));
+        let captured_clone = captured.clone();
+        registry.add_response(Arc::new(move |_, resp| {
+            captured_clone.lock().unwrap().push(resp.body.clone());
+        }));
+
+        let info = RequestInfo {
+            url: Url::parse("https://example.com/data").unwrap(),
+            method: "GET".to_string(),
+            headers: HashMap::new(),
+            resource_type: ResourceType::Fetch,
+            post_data: None,
+        };
+
+        let mut json_headers = HashMap::new();
+        json_headers.insert("content-type".to_string(), "application/json; charset=utf-8".to_string());
+        let json_resp = Response {
+            url: info.url.clone(),
+            status: 200,
+            headers: json_headers,
+            body: b"0123456789abcdefghijklmnopqrstuvwxyz".to_vec(),
+            redirected_from: Vec::new(),
+        };
+        registry.fire_response(&info, &json_resp).await;
+
+        let mut img_headers = HashMap::new();
+        img_headers.insert("content-type".to_string(), "image/png".to_string());
+        let img_resp = Response {
+            url: info.url.clone(),
+            status: 200,
+            headers: img_headers,
+            body: vec![0x89; 1024],
+            redirected_from: Vec::new(),
+        };
+        registry.fire_response(&info, &img_resp).await;
+
+        let recorded = captured.lock().unwrap();
+        assert_eq!(recorded.len(), 2);
+        assert_eq!(recorded[0], b"0123456789abcdef");
+        assert!(recorded[1].is_empty(), "binary image body must be stripped");
+    }
+
+    #[test]
+    fn loopback_proxy_resolver_allows_only_configured_proxy_host() {
+        let resolver = SsrfGuardResolver::with_loopback_proxy(
+            false,
+            true,
+            proxy_host_from_url(Some("http://localhost:41234")),
+        );
+        let loopback = [SocketAddr::from(([127, 0, 0, 1], 0))];
+        let imds = [SocketAddr::from(([169, 254, 169, 254], 0))];
+
+        assert!(resolver.is_allowed_loopback_proxy_addrs("localhost", &loopback));
+        assert!(!resolver.is_allowed_loopback_proxy_addrs("localhost", &imds));
+        assert!(!resolver.is_allowed_loopback_proxy_addrs("evil.example", &loopback));
+        assert!(!resolver.is_allowed_loopback_proxy_addrs("169.254.169.254", &imds));
+    }
+
+    #[test]
+    fn bounded_utf8_post_data_truncates_char_boundaries_and_rejects_binary() {
+        assert_eq!(bounded_utf8_post_data(b"", 64), None);
+        assert_eq!(bounded_utf8_post_data(b"hello", 5).as_deref(), Some("hello"));
+        let multi = "aé".as_bytes(); // 'a' (1 byte) + 'é' (2 bytes)
+        assert_eq!(bounded_utf8_post_data(multi, 2).as_deref(), Some("a"));
+        assert_eq!(bounded_utf8_post_data(&[0xff, 0x00, 0xfe], 16), None);
     }
 }

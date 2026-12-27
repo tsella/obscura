@@ -37,11 +37,13 @@ fn sync_client(state: &mut OpState, owner: &Arc<ObscuraHttpClient>) -> Arc<Obscu
     }
     // Use the regular transport builder, including proxy, trust roots, guarded
     // DNS and manual redirects. Never reuse connections across contexts.
-    let client = Arc::new(ObscuraHttpClient::with_full_options(
+    let mut client = ObscuraHttpClient::with_full_options(
         owner.cookie_jar.clone(),
         owner.proxy_url(),
         owner.allow_private_network,
-    ));
+    );
+    client.allow_loopback_proxy = owner.allow_loopback_proxy;
+    let client = Arc::new(client);
     state.put(Pool {
         owner: key,
         client: client.clone(),
@@ -93,6 +95,7 @@ impl SyncRequest {
             url: current.clone(),
             method: self.method.to_string(),
             headers: self.headers.clone(),
+            post_data: None,
             resource_type: if self.worker_script { ResourceType::Script } else { ResourceType::Xhr },
         };
         let user_agent = self.owner.user_agent.read().await.clone();

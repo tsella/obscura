@@ -2238,10 +2238,10 @@ impl Page {
             resource_type: "Document".into(), resolver};
         if tx.send(request).is_err() { return Ok(None); }
         let response = match resolution.await {
-            Ok(InterceptResolution::Fulfill {status, headers: supplied, body, body_base64}) => {
+            Ok(InterceptResolution::Fulfill {status, headers: supplied, body: fulfill_body, body_base64}) => {
                 DocumentProgress::mark_intercepted(None);
                 let document_request = DocumentRequest::claim(ResourceType::Document);
-                let bytes = if body_base64.is_empty() { body.into_bytes() } else {
+                let bytes = if body_base64.is_empty() { fulfill_body.into_bytes() } else {
                     BASE64.decode(body_base64).map_err(|error| PageError::NetworkError(error.to_string()))?
                 };
                 if bytes.len() > ResourceRequest::navigation().max_response_bytes {
@@ -2263,8 +2263,16 @@ impl Page {
                 let referrer = initiator.map(|source| navigation_referrer(source, url)).unwrap_or_default();
                 let mut captured = document_request.response(response, method, &referrer);
                 captured.complete();
-                let request = obscura_net::RequestInfo {url: url.clone(), method: method.into(), headers: request_headers,
-                    resource_type: ResourceType::Document};
+                let request = obscura_net::RequestInfo {
+                    url: url.clone(),
+                    method: method.into(),
+                    headers: request_headers,
+                    resource_type: ResourceType::Document,
+                    post_data: obscura_net::bounded_utf8_post_data(
+                        body,
+                        obscura_net::MAX_CAPTURED_POST_DATA_BYTES,
+                    ),
+                };
                 self.callbacks.fire_request(&request).await;
                 self.callbacks.fire_response(&request, captured.get()).await;
                 captured.finish()
@@ -2328,8 +2336,13 @@ impl Page {
                 }
                 let response = Response { url: url.clone(), status, headers: response_headers,
                     body: bytes, redirected_from: Vec::new() };
-                let info = obscura_net::RequestInfo { url: url.clone(), method: "GET".into(),
-                    headers, resource_type: ResourceType::Script };
+                let info = obscura_net::RequestInfo {
+                    url: url.clone(),
+                    method: "GET".into(),
+                    headers,
+                    resource_type: ResourceType::Script,
+                    post_data: None,
+                };
                 self.callbacks.fire_request(&info).await;
                 self.callbacks.fire_response(&info, &response).await;
                 Ok(("GET".into(), response))

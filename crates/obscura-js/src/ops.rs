@@ -2511,7 +2511,18 @@ impl RenderResourceFetcher {
         }
         let response = if let Some(response) = fulfilled {
             if let Some(callbacks) = &self.callbacks {
-                let info = obscura_net::RequestInfo { url: url.clone(), method: method.clone(), headers: HashMap::new(), resource_type: request.resource_type };
+                let info = obscura_net::RequestInfo {
+                    url: url.clone(),
+                    method: method.clone(),
+                    headers: HashMap::new(),
+                    resource_type: request.resource_type,
+                    post_data: body.as_deref().and_then(|b| {
+                        obscura_net::bounded_utf8_post_data(
+                            b,
+                            obscura_net::MAX_CAPTURED_POST_DATA_BYTES,
+                        )
+                    }),
+                };
                 callbacks.fire_request(&info).await;
                 callbacks.fire_response(&info, &response).await;
             }
@@ -6003,6 +6014,9 @@ async fn fetch_url_inner(
     let custom_headers: std::collections::HashMap<String, String> =
         override_headers.unwrap_or_else(|| serde_json::from_str(&headers_json).unwrap_or_default());
 
+    let captured_post_data =
+        obscura_net::bounded_utf8_post_data(&body, obscura_net::MAX_CAPTURED_POST_DATA_BYTES);
+
     // Passive request observation (non-blocking). Fires for every request that
     // reaches the network (Fulfill/Fail from the interception channel short-
     // circuit earlier). on_request/on_response previously fired only for
@@ -6015,6 +6029,7 @@ async fn fetch_url_inner(
                     method: method.clone(),
                     headers: custom_headers.clone(),
                     resource_type,
+                    post_data: captured_post_data.clone(),
                 };
                 cbs.fire_request(&info).await;
             }
@@ -6479,8 +6494,11 @@ async fn fetch_url_inner(
                     resp_bytes.to_vec(), redirected_from,
                 );
                 let info = RequestInfo {
-                    url: resp.url.clone(), method: current_method.as_str().to_string(),
-                    headers: resp_headers.clone(), resource_type,
+                    url: resp.url.clone(),
+                    method: current_method.as_str().to_string(),
+                    headers: resp_headers.clone(),
+                    resource_type,
+                    post_data: captured_post_data.clone(),
                 };
                 cbs.fire_response(&info, &resp).await;
             }
@@ -6796,8 +6814,14 @@ async fn stealth_fetch_all(
                     resp_bytes.clone(), redirected_from,
                 );
                 let info = RequestInfo {
-                    url: resp.url.clone(), method: current_method.clone(),
-                    headers: resp_headers.clone(), resource_type,
+                    url: resp.url.clone(),
+                    method: current_method.clone(),
+                    headers: resp_headers.clone(),
+                    resource_type,
+                    post_data: obscura_net::bounded_utf8_post_data(
+                        &current_body,
+                        obscura_net::MAX_CAPTURED_POST_DATA_BYTES,
+                    ),
                 };
                 cbs.fire_response(&info, &resp).await;
             }
