@@ -187,8 +187,9 @@ Object.defineProperty(globalThis, '__obscura_snapshot_compile', {
     functions.add(setUpAsyncStub('', function(id, a, b, c) {}));
     functions.add(setUpAsyncStub('', function(id, a, b, c, d, e, f, g, h, i) {}));
     const targets = [
-      [Node, ['nodeType', 'textContent', 'parentNode', 'isConnected', 'getRootNode', 'appendChild', 'insertBefore']],
-      [Element, ['nodeType', 'localName', 'tagName', 'innerHTML', 'getAttribute', 'setAttribute', 'querySelector', 'querySelectorAll', 'id', 'append', 'dispatchEvent']],
+      [Node, ['nodeType', 'textContent', 'parentNode', 'isConnected', 'getRootNode', 'appendChild', 'insertBefore', 'removeChild']],
+      [Element, ['nodeType', 'localName', 'tagName', 'innerHTML', 'getAttribute', 'setAttribute', 'removeAttribute', 'classList', 'querySelector', 'querySelectorAll', 'id', 'append', 'dispatchEvent']],
+      [DOMTokenList, ['toggle', 'add', 'remove', '_tokens', '_write']],
       [Document, ['title', 'body', 'documentElement', 'getElementById', 'querySelector', 'querySelectorAll', 'createElement', 'createTextNode']],
       [HTMLImageElement, ['src']],
       [Text, ['nodeType']],

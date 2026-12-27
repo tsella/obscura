@@ -132,6 +132,8 @@ Object.defineProperty(globalThis, "__obscura_binding_called", {
 });
 
 globalThis.__obscura_errors = [];
+globalThis.__obscura_objects = {};
+globalThis.__obscura_oid = 0;
 
 globalThis.addEventListener = globalThis.addEventListener || function(){};
 globalThis.onunhandledrejection = function(e) { if (e?.preventDefault) e.preventDefault(); };
@@ -171,6 +173,24 @@ const _DOM_TREE_MUTATION_COMMANDS = new Set([
 // the caller's. Set by __obscura_init; 0 is the page.
 let _realmFrameId = 0;
 let _realmContextId = 0;
+
+function _notifyDomMutation() {
+  _domMutationEpoch++;
+  if (_activeFontDemandSet?._hasUnloadedFaces && !_activeFontDemandSet._demandDirty)
+    _activeFontDemandSet._scheduleDemand();
+  if (typeof globalThis.__obscura_recompute_resizes === "function") {
+    globalThis.__obscura_recompute_resizes();
+  }
+  if (typeof globalThis.__obscura_recompute_intersections === "function") {
+    globalThis.__obscura_recompute_intersections();
+  }
+}
+
+function _notifyDomTreeMutation() {
+  _treeMutationEpoch++;
+  const focused = globalThis.__obscura_focused;
+  if (focused && !focused.isConnected) globalThis.__obscura_focused = null;
+}
 
 const _dom = (cmd, a1, a2) => {
   let result = __obscuraCore.ops.op_dom(cmd, String(a1 ?? ""), String(a2 ?? ""), _realmFrameId);
@@ -567,6 +587,8 @@ function _resolveResourceUrl(src) {
 
 const _linkedStylesheetNodes = new WeakMap();
 const _linkElementSheets = new WeakMap();
+let _linkedStylesheetNodeCount = 0;
+let _linkElementSheetCount = 0;
 
 function _linkedStylesheetHref(link, explicitHref) {
   const raw = explicitHref || link?.getAttribute?.("href") || link?.href || "";
@@ -576,11 +598,13 @@ function _linkedStylesheetHref(link, explicitHref) {
 function _registerLinkedStylesheet(link, explicitHref) {
   if (!link) return null;
   const href = _linkedStylesheetHref(link, explicitHref);
+  if (!_linkedStylesheetNodes.has(link)) _linkedStylesheetNodeCount++;
   _linkedStylesheetNodes.set(link, true);
   let sheet = _linkElementSheets.get(link);
   if (!sheet) {
     sheet = new CSSStyleSheet();
     _linkElementSheets.set(link, sheet);
+    _linkElementSheetCount++;
   }
   sheet._bindLinkedOwner(link, href);
   return sheet;
@@ -862,6 +886,62 @@ function _elementChildFromEdge(parent, last) {
 const _domTextContent = (nid) => _isNodeIndex(nid)
   ? __obscuraCore.ops.op_dom_text_content(nid, _realmFrameId)
   : (_domParse("text_content", nid) ?? "");
+const _domGetAttribute = (nid, name) => _isNodeIndex(nid)
+  ? __obscuraCore.ops.op_dom_get_attribute(nid, name, _realmFrameId)
+  : _domParse("get_attribute", nid, name);
+function _domSetAttribute(nid, name, value) {
+  if (_isNodeIndex(nid)) {
+    __obscuraCore.ops.op_dom_set_attribute(nid, name, value, _realmFrameId);
+    _notifyDomMutation();
+  } else {
+    _dom("set_attribute", nid, name + "\0" + value);
+  }
+}
+function _domRemoveAttribute(nid, name) {
+  if (_isNodeIndex(nid)) {
+    __obscuraCore.ops.op_dom_remove_attribute(nid, name, _realmFrameId);
+    _notifyDomMutation();
+  } else {
+    _dom("remove_attribute", nid, name);
+  }
+}
+function _domAppendChild(parentNid, childNid) {
+  if (_isNodeIndex(parentNid) && _isNodeIndex(childNid)) {
+    const status = __obscuraCore.ops.op_dom_append_child(parentNid, childNid, _realmFrameId);
+    if (status >= 0) {
+      _notifyDomMutation();
+      if (status === 1) _notifyDomTreeMutation();
+      return status === 1;
+    }
+  }
+  return _dom("append_child", parentNid, childNid) === "true";
+}
+function _domRemoveChild(childNid) {
+  if (_isNodeIndex(childNid)) {
+    const status = __obscuraCore.ops.op_dom_remove_child(childNid, _realmFrameId);
+    if (status >= 0) {
+      _notifyDomMutation();
+      if (status === 1) _notifyDomTreeMutation();
+      return status === 1;
+    }
+  }
+  return _dom("remove_child", childNid) === "true";
+}
+function _domInsertBefore(newNid, refNid) {
+  if (_isNodeIndex(newNid) && _isNodeIndex(refNid)) {
+    const status = __obscuraCore.ops.op_dom_insert_before(newNid, refNid, _realmFrameId);
+    if (status >= 0) {
+      _notifyDomMutation();
+      if (status === 1) _notifyDomTreeMutation();
+      return status === 1;
+    }
+  }
+  return _dom("insert_before", newNid, refNid) === "true";
+}
+const _domHasElementChild = (nid) => !_isNodeIndex(nid)
+  || __obscuraCore.ops.op_dom_has_element_child(nid, _realmFrameId);
+const _domHasWindowNamed = (nid) => !_isNodeIndex(nid)
+  || __obscuraCore.ops.op_dom_has_window_named(nid, _realmFrameId);
 const _formStateLoaded = new Set();
 function _loadFormState(nid) {
   if (_formStateLoaded.has(nid)) return;
@@ -3272,12 +3352,14 @@ function __prepareInsertedSubtree(root) {
     scripts.push(root);
     seen.add(root._nid);
   }
-  const ids = _domParse("query_selector_all_scoped", root._nid, "script,iframe,img[onload],img[onerror]") || [];
-  for (const nid of ids) {
-    const script = _wrapEl(+nid);
-    if (script && !seen.has(script._nid)) {
-      scripts.push(script);
-      seen.add(script._nid);
+  if (_domHasElementChild(root._nid)) {
+    const ids = _domParse("query_selector_all_scoped", root._nid, "script,iframe,img[onload],img[onerror]") || [];
+    for (const nid of ids) {
+      const script = _wrapEl(+nid);
+      if (script && !seen.has(script._nid)) {
+        scripts.push(script);
+        seen.add(script._nid);
+      }
     }
   }
   for (const script of scripts) {
@@ -3618,12 +3700,14 @@ function _hasMutationObservers() {
 function _removeNode(parent, child, suppress, method = "removeChild") {
   const observed = !suppress && _hasMutationObservers();
   const [previousSibling, nextSibling] = observed ? _recordSiblings(child) : [null, null];
-  const removedWindowNames = _windowNamedNamesInTree(child);
+  const removedWindowNames = _windowNamedPropertyNames.size > 0
+    ? _windowNamedNamesInTree(child)
+    : null;
   if (child instanceof Element) _releaseLinkedStylesheetsIn(child);
   const leavingCustomElements = _connectedCustomElementsIn(child, true);
   const parentConnected = parent.isConnected;
   const rangeIndex = _liveBoundaries ? _rangeRemovalIndex(parent, child) : -1;
-  const removed = _dom("remove_child", child._nid) === "true";
+  const removed = _domRemoveChild(child._nid);
   if (!removed) {
     throw _mutationError(method, "The node to be removed is not a child of this node.", "NotFoundError");
   }
@@ -3632,7 +3716,7 @@ function _removeNode(parent, child, suppress, method = "removeChild") {
   if (rangeIndex >= 0) _rangeRemoved(parent, child, rangeIndex);
   if (_foreignDocumentCount) _stampNodeDocument(child, _nodeDocumentForInsertion(parent));
   _detachStyleSheetsInSubtree(child);
-  _reconcileWindowNamedProperties(removedWindowNames);
+  if (removedWindowNames && removedWindowNames.size > 0) _reconcileWindowNamedProperties(removedWindowNames);
   if (observed) _queueTreeMutationRecord(parent, [], [child], previousSibling, nextSibling);
   _disconnectCustomElements(leavingCustomElements);
 }
@@ -3660,7 +3744,7 @@ function _insertOneNode(parent, node, child, method, queueOldParentRecord, singl
   const parentConnected = parent.isConnected;
   const inserted = child === null
     ? _appendToParent(parent, node._nid)
-    : _dom("insert_before", node._nid, child._nid) === "true";
+    : _domInsertBefore(node._nid, child._nid);
   if (!inserted) {
     // The native guard rejects cycles, the case the skipped ancestor walk covers.
     throw _mutationError(method, "The new child element contains the parent.", "HierarchyRequestError", parent);
@@ -4099,7 +4183,9 @@ class Node {
     if (_lastAppendEpoch === _treeMutationEpoch && (this === _lastAppendChild || this === _lastAppendParent))
       return _lastAppendConnected;
     if (this._treeConnectedEpoch === _treeMutationEpoch) return this._treeConnected;
-    const connected = _dom("is_connected", this._nid) === "true";
+    const connected = _isNodeIndex(this._nid)
+      ? __obscuraCore.ops.op_dom_is_connected(this._nid, _realmFrameId)
+      : _dom("is_connected", this._nid) === "true";
     if (Object.isExtensible(this)) {
       this._treeConnected = connected;
       this._treeConnectedEpoch = _treeMutationEpoch;
@@ -4272,6 +4358,8 @@ class Comment extends CharacterData {
 // associated content attribute as an ordered set of tokens and writes changes
 // straight back, so reads and writes stay live with the element. A Proxy is
 // layered on top so numeric indexing (list[0]) hits item().
+const _ASCII_WS_SPLIT_RE = /[ \t\n\f\r]+/;
+const _ASCII_WS_TEST_RE = /[ \t\n\f\r]/;
 class DOMTokenList {
   constructor(el, attr, supportedTokens) {
     // Non-enumerable so the element <-> token-list cycle is not visible to
@@ -4282,11 +4370,17 @@ class DOMTokenList {
     Object.defineProperty(this, "_supported", { value: supportedTokens || null, writable: true, enumerable: false });
     return new Proxy(this, {
       get(t, k, r) {
-        if (typeof k === "string" && /^\d+$/.test(k)) return t.item(+k);
+        if (typeof k === "string" && k.length > 0) {
+          const c = k.charCodeAt(0);
+          if (c >= 48 && c <= 57 && /^\d+$/.test(k)) return t.item(+k);
+        }
         return Reflect.get(t, k, r);
       },
       has(t, k) {
-        if (typeof k === "string" && /^\d+$/.test(k)) return +k < t.length;
+        if (typeof k === "string" && k.length > 0) {
+          const c = k.charCodeAt(0);
+          if (c >= 48 && c <= 57 && /^\d+$/.test(k)) return +k < t.length;
+        }
         return Reflect.has(t, k);
       },
     });
@@ -4295,9 +4389,19 @@ class DOMTokenList {
   _tokens() {
     const v = this._el.getAttribute(this._attr);
     if (!v) return [];
-    const seen = new Set();
+    if (!_ASCII_WS_TEST_RE.test(v)) return [v];
+    const parts = v.split(_ASCII_WS_SPLIT_RE);
     const out = [];
-    for (const tok of v.split(/[ \t\n\f\r]+/)) {
+    if (parts.length <= 6) {
+      for (let i = 0; i < parts.length; i++) {
+        const tok = parts[i];
+        if (tok && out.indexOf(tok) === -1) out.push(tok);
+      }
+      return out;
+    }
+    const seen = new Set();
+    for (let i = 0; i < parts.length; i++) {
+      const tok = parts[i];
       if (tok && !seen.has(tok)) { seen.add(tok); out.push(tok); }
     }
     return out;
@@ -4315,7 +4419,7 @@ class DOMTokenList {
     for (const raw of tokens) {
       const tok = String(raw);
       if (tok === "") throw new DOMException("The token provided must not be empty.", "SyntaxError");
-      if (/[ \t\n\f\r]/.test(tok)) throw new DOMException("The token provided contains HTML space characters, which are not valid in tokens.", "InvalidCharacterError");
+      if (_ASCII_WS_TEST_RE.test(tok)) throw new DOMException("The token provided contains HTML space characters, which are not valid in tokens.", "InvalidCharacterError");
       if (!t.includes(tok)) t.push(tok);
     }
     this._write(t);
@@ -4325,31 +4429,51 @@ class DOMTokenList {
     for (const raw of tokens) {
       const tok = String(raw);
       if (tok === "") throw new DOMException("The token provided must not be empty.", "SyntaxError");
-      if (/[ \t\n\f\r]/.test(tok)) throw new DOMException("The token provided contains HTML space characters, which are not valid in tokens.", "InvalidCharacterError");
-      t = t.filter((x) => x !== tok);
+      if (_ASCII_WS_TEST_RE.test(tok)) throw new DOMException("The token provided contains HTML space characters, which are not valid in tokens.", "InvalidCharacterError");
+      const idx = t.indexOf(tok);
+      if (idx !== -1) t.splice(idx, 1);
     }
     this._write(t);
   }
   toggle(token, force) {
     const tok = String(token);
     if (tok === "") throw new DOMException("The token provided must not be empty.", "SyntaxError");
-    if (/[ \t\n\f\r]/.test(tok)) throw new DOMException("The token provided contains HTML space characters, which are not valid in tokens.", "InvalidCharacterError");
-    const t = this._tokens();
-    const has = t.includes(tok);
-    if (has) {
+    if (_ASCII_WS_TEST_RE.test(tok)) throw new DOMException("The token provided contains HTML space characters, which are not valid in tokens.", "InvalidCharacterError");
+    const el = this._el;
+    const attr = this._attr;
+    const raw = el.getAttribute(attr);
+    if (!raw) {
+      if (force === false) return false;
+      el.setAttribute(attr, tok);
+      return true;
+    }
+    if (raw === tok) {
       if (force === true) return true;
-      this._write(t.filter((x) => x !== tok));
+      el.setAttribute(attr, "");
+      return false;
+    }
+    if (!_ASCII_WS_TEST_RE.test(raw)) {
+      if (force === false) return false;
+      el.setAttribute(attr, raw + " " + tok);
+      return true;
+    }
+    const t = this._tokens();
+    const idx = t.indexOf(tok);
+    if (idx !== -1) {
+      if (force === true) return true;
+      t.splice(idx, 1);
+      el.setAttribute(attr, t.join(" "));
       return false;
     }
     if (force === false) return false;
     t.push(tok);
-    this._write(t);
+    el.setAttribute(attr, t.join(" "));
     return true;
   }
   replace(token, newToken) {
     const a = String(token), b = String(newToken);
     if (a === "" || b === "") throw new DOMException("The token provided must not be empty.", "SyntaxError");
-    if (/[ \t\n\f\r]/.test(a) || /[ \t\n\f\r]/.test(b)) throw new DOMException("The token provided contains HTML space characters, which are not valid in tokens.", "InvalidCharacterError");
+    if (_ASCII_WS_TEST_RE.test(a) || _ASCII_WS_TEST_RE.test(b)) throw new DOMException("The token provided contains HTML space characters, which are not valid in tokens.", "InvalidCharacterError");
     const t = this._tokens();
     const i = t.indexOf(a);
     if (i === -1) return false;
@@ -5528,13 +5652,13 @@ class Element extends Node {
     // Write-only wrappers need no second copy of every native attribute.
     // Cache on the first read, and keep ordinary writes coherent thereafter.
     // Parsed nodes and namespace-aware mutations continue to read natively.
-    if (!this._trackAttributes) return _domParse("get_attribute", this._nid, n);
+    if (!this._trackAttributes) return _domGetAttribute(this._nid, n);
     let cache = _attributeMirrorGet(this);
-    if (cache === null) return _domParse("get_attribute", this._nid, n);
+    if (cache === null) return _domGetAttribute(this._nid, n);
     if (cache === undefined) _attributeMirrorSet(this, cache = new Map());
     const hit = cache.get(n);
     if (hit !== undefined) return hit;
-    const value = _domParse("get_attribute", this._nid, n);
+    const value = _domGetAttribute(this._nid, n);
     if (value !== null) cache.set(n, value);
     return value;
   }
@@ -5568,7 +5692,7 @@ class Element extends Node {
     if (written) {
       _noteDomMutation(false);
     } else {
-      _dom("set_attribute", this._nid, n + "\0" + value);
+      _domSetAttribute(this._nid, n, value);
     }
     if (detailsWasOpen !== null) _queueDetailsToggle(this, detailsWasOpen);
     if (n === "src" && this.localName === "iframe" && !this.hasAttribute('srcdoc')) {
@@ -5593,12 +5717,14 @@ class Element extends Node {
       }
     }
     if (n === "style") _elementStyleGet(this)?._replaceFromAttribute(value);
-    _eventHandlerAttributeChanged(this, n);
+    if (n.length > 2 && n.charCodeAt(0) === 111 && n.charCodeAt(1) === 110) {
+      _eventHandlerAttributeChanged(this, n);
+    }
     if (popoverPrev !== undefined) this._popoverTypeMaybeChanged(popoverPrev);
     if (_hasMutationObservers()) _queueAttributeMutationRecord(this, n, null, observedOldValue);
     if (customOldValue !== undefined) _customElementCallback(this, 'attributeChangedCallback', [n, customOldValue, value, null]);
-    if (this.localName === "source"
-        && (n === "srcset" || n === "sizes" || n === "media" || n === "type")) {
+    if ((n === "srcset" || n === "sizes" || n === "media" || n === "type")
+        && this.localName === "source") {
       const picture = this.parentElement;
       const image = picture && picture.localName === "picture"
         ? picture.querySelector("img")
@@ -5644,7 +5770,7 @@ class Element extends Node {
     const observedOldValue = _hasMutationObservers() ? this.getAttribute(n) : null;
     const customOldValue = _customElementObserves(this, n) ? this.getAttribute(n) : null;
     const handlerWasPresent = n.startsWith('on') && this.hasAttribute(n);
-    _dom("remove_attribute", this._nid, n);
+    _domRemoveAttribute(this._nid, n);
     if (detailsWasOpen !== null) _queueDetailsToggle(this, detailsWasOpen);
     if (observedOldValue !== null) _queueAttributeMutationRecord(this, n, null, observedOldValue);
     if (this._trackAttributes) _attributeMirrorGet(this)?.delete(n);
@@ -7748,7 +7874,7 @@ class Document extends Node {
       const title = this.querySelector("title");
       return title ? title.textContent.replace(/[\t\n\f\r ]+/g, " ").trim() : "";
     }
-    return _domParse("document_title") ?? "";
+    return __obscuraCore.ops.op_dom_document_title(_realmFrameId);
   }
   set title(v) {
     const value = String(v);
@@ -7877,7 +8003,7 @@ class Document extends Node {
     const method = _documentRealmMember(this, 'querySelector');
     if (method) return Reflect.apply(method, this, [s]);
     if (this._detached) return _wrapEl(+_dom("query_selector_scoped", this._nid, s));
-    return _wrapEl(+_dom("query_selector", s));
+    return _wrapEl(__obscuraCore.ops.op_dom_query_selector(String(s), _realmFrameId));
   }
   querySelectorAll(s) {
     const method = _documentRealmMember(this, 'querySelectorAll');
@@ -7889,7 +8015,7 @@ class Document extends Node {
     }
     const ids = (detached
       ? _domParse("query_selector_all_scoped", this._nid, s)
-      : _domParse("query_selector_all", s)) || [];
+      : __obscuraCore.ops.op_dom_query_selector_all(String(s), _realmFrameId)) || [];
     return _elementNodeList(ids);
   }
   getElementsByTagName(t) { return HTMLCollection._from(this.querySelectorAll(t)); }
@@ -7936,8 +8062,11 @@ class Document extends Node {
       el._templateContent = this.createDocumentFragment();
       el._templateContent._fragmentContext = 'template';
     }
-    const definition = globalThis.customElements?._registry?.get(localName);
-    if (el && definition) globalThis.customElements._upgradeElement(el, definition);
+    const ceRegistry = globalThis.customElements?._registry;
+    if (el && ceRegistry && ceRegistry.size > 0) {
+      const definition = ceRegistry.get(localName);
+      if (definition) globalThis.customElements._upgradeElement(el, definition);
+    }
     return el;
   }
   createElementNS(ns, t) {
@@ -12411,6 +12540,7 @@ class CSSStyleSheet extends StyleSheet {
 }
 
 const _styleElementSheets = new WeakMap();
+let _styleElementSheetCount = 0;
 function _styleElementIsCssomBridge(style) {
   return style.hasAttribute("data-obscura-adopted");
 }
@@ -12433,6 +12563,7 @@ function _sheetForStyleElement(style) {
     sheet = new CSSStyleSheet();
     sheet._bindOwner(style);
     _styleElementSheets.set(style, sheet);
+    _styleElementSheetCount++;
   }
   return sheet;
 }
@@ -12443,6 +12574,7 @@ function _detachStyleSheet(style) {
   sheet._ownerNode = null;
   sheet._sourceNode = null;
   _styleElementSheets.delete(style);
+  if (_styleElementSheetCount > 0) _styleElementSheetCount--;
 }
 function _linkElementHasCssSheet(link) {
   if (!link || link.localName !== "link" || !link.isConnected) return false;
@@ -12469,6 +12601,7 @@ function _detachLinkedStyleSheet(link) {
   sheet._ownerNode = null;
   sheet._sourceNode = null;
   _linkElementSheets.delete(link);
+  if (_linkElementSheetCount > 0) _linkElementSheetCount--;
 }
 // Drop the native bytes a host-fetched linked sheet installed for `link`.
 // Node.removeChild used to be the only path that did this; innerHTML and the
@@ -12477,26 +12610,33 @@ function _detachLinkedStyleSheet(link) {
 function _releaseLinkedStylesheet(link) {
   if (!_linkedStylesheetNodes.has(link)) return;
   _linkedStylesheetNodes.delete(link);
+  if (_linkedStylesheetNodeCount > 0) _linkedStylesheetNodeCount--;
   try {
     __obscuraCore.ops.op_external_stylesheet_remove(link._nid, globalThis.__obscura_frameId || 0);
   } catch (e) {}
   _detachLinkedStyleSheet(link);
 }
 function _releaseLinkedStylesheetsIn(root) {
+  if (_linkedStylesheetNodeCount === 0) return;
   if (!root || root.nodeType !== 1 && root.nodeType !== 11) return;
   if (root.nodeType === 1 && root.localName === "link") _releaseLinkedStylesheet(root);
-  if (!root.querySelectorAll) return;
+  if (!root.querySelectorAll || !_domHasElementChild(root._nid)) return;
   for (const link of root.querySelectorAll("link")) _releaseLinkedStylesheet(link);
 }
 function _detachStyleSheetsInSubtree(root) {
+  if (_styleElementSheetCount === 0 && _linkElementSheetCount === 0 && _linkedStylesheetNodeCount === 0) return;
   if (!root) return;
-  if (root.nodeType === 1 && root.localName === "style") _detachStyleSheet(root);
-  if (root.nodeType === 1 && root.localName === "link") _detachLinkedStyleSheet(root);
+  if (_styleElementSheetCount > 0 && root.nodeType === 1 && root.localName === "style") _detachStyleSheet(root);
+  if (_linkElementSheetCount > 0 && root.nodeType === 1 && root.localName === "link") _detachLinkedStyleSheet(root);
   _releaseLinkedStylesheetsIn(root);
-  if (!root.querySelectorAll) return;
-  for (const style of root.querySelectorAll("style")) _detachStyleSheet(style);
-  for (const link of root.querySelectorAll('link[rel~="stylesheet"]')) {
-    _detachLinkedStyleSheet(link);
+  if (!root.querySelectorAll || !_domHasElementChild(root._nid)) return;
+  if (_styleElementSheetCount > 0) {
+    for (const style of root.querySelectorAll("style")) _detachStyleSheet(style);
+  }
+  if (_linkElementSheetCount > 0) {
+    for (const link of root.querySelectorAll('link[rel~="stylesheet"]')) {
+      _detachLinkedStyleSheet(link);
+    }
   }
 }
 
@@ -18108,7 +18248,8 @@ function _reconcileWindowNamedProperty(name) {
 }
 
 function _windowNamedNamesInTree(root) {
-  return new Set(root ? _domParse("window_named_names", root._nid) || [] : []);
+  if (!root || !_domHasWindowNamed(root._nid)) return new Set();
+  return new Set(_domParse("window_named_names", root._nid) || []);
 }
 
 function _registerWindowNamedTree(root) {
@@ -18116,9 +18257,10 @@ function _registerWindowNamedTree(root) {
   // attached shadow trees must not manufacture own Window properties. Check
   // connectivity first: getRootNode() walks every ancestor, which made the
   // common framework pattern of building a deep detached subtree quadratic.
-  if (!root || !root.isConnected || root.getRootNode() !== globalThis.document) return;
-  const names = _windowNamedNamesInTree(root);
-  for (const name of names) _ensureWindowNamedProperty(name);
+  if (!root || !root.isConnected || !_domHasWindowNamed(root._nid)) return;
+  if (root.getRootNode() !== globalThis.document) return;
+  const names = _domParse("window_named_names", root._nid) || [];
+  for (let i = 0; i < names.length; i++) _ensureWindowNamedProperty(names[i]);
 }
 
 function _reconcileWindowNamedProperties(names) {
@@ -25008,110 +25150,113 @@ Object.defineProperty(globalThis, '__obscura_inputElementFromPoint', {
   },
 });
 
-// Ops are bound after snapshot restoration, so probe the renderer at realm
-// initialization, not while building the snapshot with an empty op table.
+// Pre-build CaretPosition and Document caret methods once at snapshot build time;
+// ops are bound after snapshot restoration, so _installCaretGeometry() only exposes
+// them on the realm when the layout caret op is present.
+const _caretPositions = new WeakMap();
+function _caretPositionState(receiver) {
+  const state = _caretPositions.get(receiver);
+  if (!state) throw new TypeError('Illegal invocation');
+  return state;
+}
+class _CaretPositionImpl {
+  constructor() { throw new TypeError('Illegal constructor'); }
+  get offsetNode() { return _caretPositionState(this).node; }
+  get offset() { return _caretPositionState(this).offset; }
+  getClientRect() {
+    const { node, offset } = _caretPositionState(this);
+    const raw = __obscuraCore.ops.op_layout_caret_rect(String(node._nid), offset, _realmFrameId);
+    const rect = raw ? JSON.parse(raw) : null;
+    return rect ? new DOMRect(rect.x, rect.y, rect.width, rect.height) : new DOMRect();
+  }
+}
+Object.defineProperty(_CaretPositionImpl, 'name', { value: 'CaretPosition', configurable: true });
+Object.defineProperty(_CaretPositionImpl.prototype, Symbol.toStringTag, { value: 'CaretPosition', configurable: true });
+for (const name of ['offsetNode', 'offset', 'getClientRect']) {
+  const descriptor = Object.getOwnPropertyDescriptor(_CaretPositionImpl.prototype, name);
+  descriptor.enumerable = true;
+  Object.defineProperty(_CaretPositionImpl.prototype, name, descriptor);
+  _markNative(descriptor.value || descriptor.get);
+}
+_markNative(_CaretPositionImpl);
+
+function _nativeCaretAt(receiver, x, y, rescopeShadow = false) {
+  if (receiver !== globalThis.document && !(receiver instanceof Document)) throw new TypeError('Illegal invocation');
+  if (receiver._nid !== globalThis.document?._nid) return null;
+  const raw = __obscuraCore.ops.op_layout_caret(x, y, _realmFrameId, rescopeShadow);
+  if (!raw) return null;
+  const [nid, offset] = JSON.parse(raw);
+  const node = _wrap(nid);
+  return node ? { node, offset } : null;
+}
+
+const _caretRangeFromPoint = _markNative(function caretRangeFromPoint(x = 0, y = 0) {
+  const method = _documentRealmMember(this, 'caretRangeFromPoint');
+  if (method) return Reflect.apply(method, this, [x, y]);
+  // The legacy Chromium extension takes optional signed integer coordinates.
+  // Rescope before wrapping native hits, including closed shadow descendants.
+  const state = _nativeCaretAt(this, +x | 0, +y | 0, true);
+  if (!state) return null;
+  const range = new Range();
+  // Widget value offsets are not DOM Range boundaries. The legacy API
+  // exposes the position before the control, not its internal editing text.
+  for (let node = state.node; node; node = node.parentNode) {
+    if (node instanceof HTMLInputElement || node instanceof HTMLTextAreaElement) {
+      range.setStartBefore(node);
+      range.collapse(true);
+      return range;
+    }
+  }
+  range.setStart(state.node, state.offset);
+  range.collapse(true);
+  return range;
+});
+
+const _caretPositionFromPoint = _markNative(function caretPositionFromPoint(x, y, options = {}) {
+  const method = _documentRealmMember(this, 'caretPositionFromPoint');
+  if (method) return Reflect.apply(method, this, arguments);
+  if (arguments.length < 2) throw new TypeError('Two coordinates are required');
+  x = +x; y = +y;
+  if (!Number.isFinite(x) || !Number.isFinite(y)) throw new TypeError('Coordinates must be finite');
+  if (options != null && typeof options !== 'object' && typeof options !== 'function') {
+    throw new TypeError('Options must be a dictionary');
+  }
+  const shadowRoots = options?.shadowRoots;
+  if (shadowRoots !== undefined && (shadowRoots == null || typeof shadowRoots[Symbol.iterator] !== 'function')) {
+    throw new TypeError('Shadow roots must be iterable');
+  }
+  const roots = shadowRoots === undefined ? [] : Array.from(shadowRoots);
+  for (const root of roots) {
+    if (!(root instanceof ShadowRoot)) throw new TypeError('Expected a ShadowRoot');
+  }
+  const state = _nativeCaretAt(this, x, y);
+  if (!state) return null;
+  let root = state.node.getRootNode();
+  while (root instanceof ShadowRoot && !roots.some(allowed => {
+    for (let current = allowed; current instanceof ShadowRoot; current = current.host.getRootNode()) {
+      if (current === root) return true;
+    }
+    return false;
+  })) {
+    const host = root.host, parent = host.parentNode;
+    if (!parent) return null;
+    state.offset = Array.prototype.indexOf.call(parent.childNodes, host);
+    state.node = parent;
+    root = parent.getRootNode();
+  }
+  const position = Object.create(_CaretPositionImpl.prototype);
+  _caretPositions.set(position, state);
+  return position;
+});
+
 const _installCaretGeometry = (function _installCaretGeometry() {
-  if (typeof __obscuraCore.ops.op_layout_caret !== 'function') return {};
-  const positions = new WeakMap();
-  function positionState(receiver) {
-    const state = positions.get(receiver);
-    if (!state) throw new TypeError('Illegal invocation');
-    return state;
-  }
-  const CaretPosition = class CaretPosition {
-    constructor() { throw new TypeError('Illegal constructor'); }
-    get offsetNode() { return positionState(this).node; }
-    get offset() { return positionState(this).offset; }
-    getClientRect() {
-      const { node, offset } = positionState(this);
-      const raw = __obscuraCore.ops.op_layout_caret_rect(String(node._nid), offset, _realmFrameId);
-      const rect = raw ? JSON.parse(raw) : null;
-      return rect ? new DOMRect(rect.x, rect.y, rect.width, rect.height) : new DOMRect();
-    }
-  };
+  if (typeof __obscuraCore.ops.op_layout_caret !== 'function') return false;
   Object.defineProperty(globalThis, 'CaretPosition', {
-    value: CaretPosition, writable: true, configurable: true,
+    value: _CaretPositionImpl, writable: true, configurable: true,
   });
-  Object.defineProperty(CaretPosition.prototype, Symbol.toStringTag, { value: 'CaretPosition', configurable: true });
-  for (const name of ['offsetNode', 'offset', 'getClientRect']) {
-    const descriptor = Object.getOwnPropertyDescriptor(CaretPosition.prototype, name);
-    descriptor.enumerable = true;
-    Object.defineProperty(CaretPosition.prototype, name, descriptor);
-    _markNative(descriptor.value || descriptor.get);
-  }
-  _markNative(CaretPosition);
-  function nativeCaret(receiver, x, y, rescopeShadow = false) {
-    if (receiver !== globalThis.document && !(receiver instanceof Document)) throw new TypeError('Illegal invocation');
-    if (receiver._nid !== globalThis.document?._nid) return null;
-    const raw = __obscuraCore.ops.op_layout_caret(x, y, _realmFrameId, rescopeShadow);
-    if (!raw) return null;
-    const [nid, offset] = JSON.parse(raw);
-    const node = _wrap(nid);
-    return node ? { node, offset } : null;
-  }
-  Document.prototype.caretRangeFromPoint = function caretRangeFromPoint(x = 0, y = 0) {
-    const method = _documentRealmMember(this, 'caretRangeFromPoint');
-    if (method) return Reflect.apply(method, this, [x, y]);
-    // The legacy Chromium extension takes optional signed integer coordinates.
-    // Rescope before wrapping native hits, including closed shadow descendants.
-    const state = nativeCaret(this, +x | 0, +y | 0, true);
-    if (!state) return null;
-    const range = new Range();
-    // Widget value offsets are not DOM Range boundaries. The legacy API
-    // exposes the position before the control, not its internal editing text.
-    for (let node = state.node; node; node = node.parentNode) {
-      if (node instanceof HTMLInputElement || node instanceof HTMLTextAreaElement) {
-        range.setStartBefore(node);
-        range.collapse(true);
-        return range;
-      }
-    }
-    range.setStart(state.node, state.offset);
-    range.collapse(true);
-    return range;
-  };
-  Document.prototype.caretPositionFromPoint = function caretPositionFromPoint(x, y, options = {}) {
-    const method = _documentRealmMember(this, 'caretPositionFromPoint');
-    if (method) return Reflect.apply(method, this, arguments);
-    if (arguments.length < 2) throw new TypeError('Two coordinates are required');
-    x = +x; y = +y;
-    if (!Number.isFinite(x) || !Number.isFinite(y)) throw new TypeError('Coordinates must be finite');
-    if (options != null && typeof options !== 'object' && typeof options !== 'function') {
-      throw new TypeError('Options must be a dictionary');
-    }
-    const shadowRoots = options?.shadowRoots;
-    if (shadowRoots !== undefined && (shadowRoots == null || typeof shadowRoots[Symbol.iterator] !== 'function')) {
-      throw new TypeError('Shadow roots must be iterable');
-    }
-    const roots = shadowRoots === undefined ? [] : Array.from(shadowRoots);
-    for (const root of roots) {
-      if (!(root instanceof ShadowRoot)) throw new TypeError('Expected a ShadowRoot');
-    }
-    const state = nativeCaret(this, x, y);
-    if (!state) return null;
-    let root = state.node.getRootNode();
-    while (root instanceof ShadowRoot && !roots.some(allowed => {
-      for (let current = allowed; current instanceof ShadowRoot; current = current.host.getRootNode()) {
-        if (current === root) return true;
-      }
-      return false;
-    })) {
-      const host = root.host, parent = host.parentNode;
-      if (!parent) return null;
-      state.offset = Array.prototype.indexOf.call(parent.childNodes, host);
-      state.node = parent;
-      root = parent.getRootNode();
-    }
-    const position = Object.create(CaretPosition.prototype);
-    positions.set(position, state);
-    return position;
-  };
-  _markNative(Document.prototype.caretRangeFromPoint);
-  _markNative(Document.prototype.caretPositionFromPoint);
-  return {
-    caretRangeFromPoint: Document.prototype.caretRangeFromPoint,
-    caretPositionFromPoint: Document.prototype.caretPositionFromPoint,
-  };
+  Document.prototype.caretRangeFromPoint = _caretRangeFromPoint;
+  Document.prototype.caretPositionFromPoint = _caretPositionFromPoint;
+  return true;
 });
 
 // Capture late-defined members too, before page code can replace them.
@@ -25157,6 +25302,11 @@ const _documentMembers = Object.freeze(Object.fromEntries([
   ['setEventHandler', _eventHandlerSet],
   ['sendFrameMessage', _sendRealmMessage],
 ]));
+const _documentMembersWithCaret = Object.freeze({
+  ..._documentMembers,
+  caretRangeFromPoint: _caretRangeFromPoint,
+  caretPositionFromPoint: _caretPositionFromPoint,
+});
 
 globalThis.__obscura_init_frames = function() {
   // A parser-created <iframe src> never went through the src setter, so
@@ -25174,10 +25324,30 @@ globalThis.__obscura_init_frames = function() {
 
 };
 
+const _PERFORMANCE_TIMING_DESCRIPTORS = (() => {
+  const fields = [
+    "navigationStart", "fetchStart", "responseEnd", "domLoading", "domInteractive",
+    "domContentLoadedEventStart", "domContentLoadedEventEnd", "domComplete",
+    "loadEventStart", "loadEventEnd",
+  ];
+  const descs = Object.create(null);
+  for (let i = 0; i < fields.length; i++) {
+    const name = fields[i];
+    descs[name] = {
+      enumerable: true,
+      configurable: true,
+      get() { return +_dom('performance_timing', name); },
+    };
+  }
+  return descs;
+})();
+
 globalThis.__obscura_init = (function(skipFrames, onWrittenLoad) {
   // The host sets __obscura_frameId on a frame realm before calling this.
   _realmFrameId = globalThis.__obscura_frameId >>> 0;
-  _realmContextId = __obscuraCore.ops.op_frame_context(_realmFrameId);
+  const initInfo = __obscuraCore.ops.op_page_init_info(_realmFrameId);
+  const hasInitInfo = initInfo && initInfo.length >= 11;
+  _realmContextId = hasInitInfo ? initInfo[0] : __obscuraCore.ops.op_frame_context(_realmFrameId);
   if (globalThis.__obscura_initialFrame) {
     delete globalThis.__obscura_initialFrame;
     globalThis.postMessage = _markNative(function postMessage(data, targetOrigin, transfer) {
@@ -25191,16 +25361,20 @@ globalThis.__obscura_init = (function(skipFrames, onWrittenLoad) {
   _formCacheEpoch = null;
   _formOwnerSnapshots = new WeakMap();
   _formControlSnapshots = new WeakMap();
-  _scriptingEnabled = _domParse('scripting_enabled') !== false;
-  _sandboxOpaqueOrigin = _domParse('sandbox_opaque_origin') === true;
-  globalThis.__obscura_update_media_preferences("init");
-  const caretMembers = _installCaretGeometry();
+  _scriptingEnabled = hasInitInfo ? initInfo[1] : (_domParse('scripting_enabled') !== false);
+  _sandboxOpaqueOrigin = hasInitInfo ? initInfo[2] : (_domParse('sandbox_opaque_origin') === true);
+  if (hasInitInfo && initInfo[3]) {
+    globalThis.__obscura_recompute_media_queries();
+  } else {
+    globalThis.__obscura_update_media_preferences("init");
+  }
+  const hasCaret = _installCaretGeometry();
   __obscuraCore.ops.op_register_document_realm(
-    Object.keys(caretMembers).length ? Object.freeze({ ..._documentMembers, ...caretMembers }) : _documentMembers,
+    hasCaret ? _documentMembersWithCaret : _documentMembers,
     _realmFrameId);
   _browserPostedTaskWakePending = false;
   for (const queue of _browserPostedTaskQueues) _browserPostedTaskDiscardQueue(queue);
-  const seed = __obscuraCore.ops.op_fingerprint_seed();
+  const seed = hasInitInfo ? initInfo[4] : __obscuraCore.ops.op_fingerprint_seed();
   _fpSeed = seed < 0 ? (Date.now() ^ (Math.random() * 0xFFFFFFFF >>> 0)) : seed;
   _fpCache = null;
   // A real navigation just completed (this runs after set_url), so drop any
@@ -25209,7 +25383,7 @@ globalThis.__obscura_init = (function(skipFrames, onWrittenLoad) {
   globalThis.__virtualUrl = null;
   _installWasmStreamingFallback();
 
-  const documentNid = +_dom("document_node_id");
+  const documentNid = hasInitInfo ? initInfo[5] : +_dom("document_node_id");
   const document = new Document(documentNid);
   _document = document;
   _activeFontDemandSet = null;
@@ -25218,11 +25392,16 @@ globalThis.__obscura_init = (function(skipFrames, onWrittenLoad) {
   // canonical so getRootNode(), isConnected, and identity comparisons return
   // the same Document object exposed as globalThis.document.
   _cache.set(documentNid, document);
-  const previousWindowNames = new Set(_windowNamedPropertyNames);
-  _registerWindowNamedTree(document.documentElement);
-  _reconcileWindowNamedProperties(previousWindowNames);
+  const hasPreviousNames = _windowNamedPropertyNames.size > 0;
+  const previousWindowNames = hasPreviousNames ? new Set(_windowNamedPropertyNames) : null;
+  if (!hasInitInfo || initInfo[8]) {
+    _registerWindowNamedTree(document.documentElement);
+  }
+  if (hasPreviousNames) _reconcileWindowNamedProperties(previousWindowNames);
   // Materialize only parser images whose HTML handlers observe completion.
-  document.querySelectorAll('img[onload],img[onerror]');
+  if (!hasInitInfo || initInfo[9]) {
+    document.querySelectorAll('img[onload],img[onerror]');
+  }
 
   const scr = _fp('screen');
   const sw = Number.isFinite(globalThis.__obscura_screen_w) && globalThis.__obscura_screen_w > 0
@@ -25248,14 +25427,9 @@ globalThis.__obscura_init = (function(skipFrames, onWrittenLoad) {
   var memValues = globalThis.__obscura_stealth ? [4, 8] : [0.25, 0.5, 1, 2, 4, 8];
   globalThis.__obscura_mem = memValues[Math.floor(_fpRand(401) * memValues.length)];
 
-  const timing = {};
-  for (const name of Object.keys(JSON.parse(_dom('performance_timing')))) {
-    Object.defineProperty(timing, name, {
-      enumerable: true, get() { return +_dom('performance_timing', name); },
-    });
-  }
+  const timing = Object.defineProperties({}, _PERFORMANCE_TIMING_DESCRIPTORS);
   Object.defineProperty(globalThis.performance, 'timeOrigin', {
-    configurable: true, value: +_dom('performance_time_origin'), writable: false,
+    configurable: true, value: hasInitInfo ? initInfo[6] : +_dom('performance_time_origin'), writable: false,
   });
   Object.defineProperty(globalThis.performance, 'timing', {
     configurable: true, value: timing, writable: false,
@@ -25277,16 +25451,19 @@ globalThis.__obscura_init = (function(skipFrames, onWrittenLoad) {
   // wrongly changes everything after it.
   _installFramingRelationships();
 
-  if (!skipFrames && JSON.parse(__obscuraCore.ops.op_frame_preload_scripts()).length === 0) globalThis.__obscura_init_frames();
+  const hasPreload = hasInitInfo
+    ? initInfo[7]
+    : JSON.parse(__obscuraCore.ops.op_frame_preload_scripts()).length !== 0;
+  if (!skipFrames && !hasPreload && (!hasInitInfo || initInfo[10])) globalThis.__obscura_init_frames();
 
-  // Hide internals (_*, obscura, Obscura). The set of keys is static at
-  // snapshot-build time, so we precompute it ONCE below (after this
-  // function definition) and reuse it on every page init. Was an
-  // Object.keys + filter on every navigation, ~5-40ms per page on
-  // SPAs that load 1000+ globals.
-  const toHide = globalThis.__obscura_hide_list || [];
-  for (let i = 0; i < toHide.length; i++) {
-    try { Object.defineProperty(globalThis, toHide[i], { enumerable: false }); } catch(e) {}
+  // Snapshot-time internals were already marked non-enumerable during build.
+  // Only inspect currently enumerable globals to hide any runtime-set keys.
+  const enumerableKeys = Object.keys(globalThis);
+  for (let i = 0; i < enumerableKeys.length; i++) {
+    const k = enumerableKeys[i];
+    if (k.charCodeAt(0) === 95 || k.includes('obscura') || k.includes('Obscura')) {
+      try { Object.defineProperty(globalThis, k, { enumerable: false }); } catch(e) {}
+    }
   }
   delete globalThis.__obscura_init;
 });
@@ -25304,6 +25481,9 @@ globalThis.__obscura_hide_list = Object.getOwnPropertyNames(globalThis).filter(k
   k !== '__obscura_snapshot_compile' &&
   (k.startsWith('_') || k.includes('obscura') || k.includes('Obscura'))
 );
+for (let i = 0; i < globalThis.__obscura_hide_list.length; i++) {
+  try { Object.defineProperty(globalThis, globalThis.__obscura_hide_list[i], { enumerable: false }); } catch(e) {}
+}
 
 /* ===== WPT conformance shims: batch 2 ===== */
 
@@ -26012,6 +26192,9 @@ if (typeof globalThis.__obscura_snapshot_compile === 'function') {
     HTMLImageElement.prototype._runImageRequest, HTMLImageElement.prototype._refreshImageFromCache,
     HTMLImageElement.prototype._applyImageMetadata, HTMLImageElement.prototype._resolveImageDecodes,
     HTMLImageElement.prototype._rejectImageDecodes,
+    _notifyDomMutation, _notifyDomTreeMutation, _domGetAttribute, _domSetAttribute,
+    _domRemoveAttribute, _domAppendChild, _domRemoveChild, _domInsertBefore,
+    _domHasElementChild, _domHasWindowNamed, _removeNode, _wrap,
   ]);
 }
 

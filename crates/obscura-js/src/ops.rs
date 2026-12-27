@@ -3563,6 +3563,951 @@ fn op_dom_contains(state: &OpState, nid: u32, other: u32, frame_id: u32) -> bool
     gs.dom.as_ref().is_some_and(|dom| dom.is_descendant(NodeId::new(nid), NodeId::new(other)))
 }
 
+/// Fast-path `getAttribute` avoiding nid string formatting/parsing and JSON round-trips.
+#[op2]
+fn op_dom_get_attribute<'s, 'i>(
+    scope: &mut v8::PinScope<'s, 'i>,
+    state: &OpState,
+    nid: u32,
+    #[string] name: &str,
+    frame_id: u32,
+) -> v8::Local<'s, v8::Value> {
+    let found = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let shared = frame_state(state, frame_id);
+        let gs = shared.borrow();
+        let dom = gs.dom.as_ref()?;
+        dom.with_node(NodeId::new(nid), |n| {
+            n.get_attribute(name)
+                .and_then(|val| v8::String::new(scope, val).map(Into::into))
+        })
+        .flatten()
+    }))
+    .unwrap_or(None);
+    found.unwrap_or_else(|| v8::null(scope).into())
+}
+
+#[cfg(feature = "render")]
+fn note_render_invalidation(
+    state: &mut ObscuraState,
+    direct_root: Option<NodeId>,
+    scope_root: Option<NodeId>,
+    retained: Option<obscura_render::RetainedStyleMutation>,
+) {
+    let mutation_time_ms = (state.animation_timeline_origin.elapsed().as_secs_f64() * 1_000.0)
+        .min(f64::from(f32::MAX)) as f32;
+    if let Some(root) = direct_root {
+        let direct_nodes = state
+            .dom
+            .as_ref()
+            .map(|dom| {
+                let mut nodes = vec![root];
+                if dom.with_node(root, |n| n.first_child.is_some()).unwrap_or(false) {
+                    nodes.extend(dom.descendants(root));
+                }
+                nodes
+            })
+            .unwrap_or_default();
+        for node in direct_nodes {
+            state
+                .animation_timeline
+                .note_start_candidate(node, mutation_time_ms);
+        }
+    }
+    if let Some(root) = scope_root {
+        state
+            .animation_timeline
+            .note_subtree_start_candidate(root, mutation_time_ms);
+    }
+    if let Some(mutation) = retained {
+        let kept = state.prepared_render.is_some()
+            && queue_retained_style_mutation(&mut state.pending_style_mutations, mutation);
+        if !kept {
+            state.prepared_render = None;
+            state.pending_style_mutations.clear();
+        }
+    } else {
+        state.prepared_render = None;
+        state.pending_style_mutations.clear();
+    }
+    state.resolved_scroll = None;
+}
+
+/// Fast-path `setAttribute` with numeric `nid` and unescaped `(name, value)` strings.
+#[op2(fast)]
+fn op_dom_set_attribute(
+    state: &OpState,
+    nid: u32,
+    #[string] name: &str,
+    #[string] value: &str,
+    frame_id: u32,
+) -> bool {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let shared = frame_state(state, frame_id);
+        let mut gs = shared.borrow_mut();
+        let node_id = NodeId::new(nid);
+        #[cfg(all(feature = "native-webgl", target_os = "linux"))]
+        if !gs.canvas_surfaces.is_empty() {
+            let nid_str = nid.to_string();
+            let payload = format!("{name}\0{value}");
+            gs.reset_native_canvas_for_attribute("set_attribute", &nid_str, &payload);
+        }
+        let Some((actual_change, connected, old_id)) = gs.dom.as_ref().map(|dom| {
+            let actual_change = dom
+                .with_node(node_id, |node| node.get_attribute(name) != Some(value))
+                .unwrap_or(true);
+            let connected = if actual_change {
+                node_is_connected(dom, node_id)
+            } else {
+                false
+            };
+            let old_id = if actual_change && name == "id" {
+                dom.with_node(node_id, |n| n.get_attribute("id").map(str::to_owned))
+                    .flatten()
+            } else {
+                None
+            };
+            (actual_change, connected, old_id)
+        }) else {
+            return false;
+        };
+        let invalidate = connected && actual_change;
+        if invalidate {
+            gs.activity_generation = gs.activity_generation.wrapping_add(1);
+            #[cfg(feature = "render")]
+            {
+                let retained = if gs.prepared_render.is_some() {
+                    gs.dom.as_ref().and_then(|dom| {
+                        if dom.containing_shadow_root(node_id).is_some()
+                            || obscura_render::dom::retained_attribute_mutation_kind(
+                                dom, node_id, name,
+                            ) == obscura_render::dom::RetainedAttributeMutationKind::Full
+                        {
+                            return None;
+                        }
+                        let old_value = dom
+                            .with_node(node_id, |n| n.get_attribute(name).map(str::to_owned))
+                            .flatten();
+                        Some(
+                            obscura_render::AttributeStyleMutation {
+                                node: node_id,
+                                name: name.to_string(),
+                                old_value,
+                                new_value: Some(value.to_string()),
+                            }
+                            .into(),
+                        )
+                    })
+                } else {
+                    None
+                };
+                note_render_invalidation(&mut gs, Some(node_id), None, retained);
+            }
+        }
+        #[cfg(feature = "render")]
+        if matches!(name, "src" | "srcset" | "sizes" | "crossorigin") {
+            gs.render_resources.forget_html_image_request(node_id);
+        }
+        if actual_change {
+            if let Some(dom) = gs.dom.as_ref() {
+                dom.with_node_mut(node_id, |n| n.set_attribute(name, value.to_string()));
+                if name == "id" {
+                    dom.update_id_index(node_id, old_id.as_deref(), Some(value));
+                }
+            }
+        }
+        true
+    }))
+    .unwrap_or_else(|_| {
+        tracing::error!("op_dom_set_attribute panicked");
+        false
+    })
+}
+
+/// Fast-path `removeAttribute` with numeric `nid`.
+#[op2(fast)]
+fn op_dom_remove_attribute(
+    state: &OpState,
+    nid: u32,
+    #[string] name: &str,
+    frame_id: u32,
+) -> bool {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let shared = frame_state(state, frame_id);
+        let mut gs = shared.borrow_mut();
+        let node_id = NodeId::new(nid);
+        #[cfg(all(feature = "native-webgl", target_os = "linux"))]
+        if !gs.canvas_surfaces.is_empty() {
+            let nid_str = nid.to_string();
+            gs.reset_native_canvas_for_attribute("remove_attribute", &nid_str, name);
+        }
+        let Some((existed, connected, old_id)) = gs.dom.as_ref().map(|dom| {
+            let existed = dom
+                .with_node(node_id, |node| node.get_attribute(name).is_some())
+                .unwrap_or(false);
+            let connected = if existed {
+                node_is_connected(dom, node_id)
+            } else {
+                false
+            };
+            let old_id = if existed && name == "id" {
+                dom.with_node(node_id, |n| n.get_attribute("id").map(str::to_owned))
+                    .flatten()
+            } else {
+                None
+            };
+            (existed, connected, old_id)
+        }) else {
+            return false;
+        };
+        if connected && existed {
+            gs.activity_generation = gs.activity_generation.wrapping_add(1);
+            #[cfg(feature = "render")]
+            {
+                let retained = if gs.prepared_render.is_some() {
+                    gs.dom.as_ref().and_then(|dom| {
+                        if dom.containing_shadow_root(node_id).is_some()
+                            || obscura_render::dom::retained_attribute_mutation_kind(
+                                dom, node_id, name,
+                            ) == obscura_render::dom::RetainedAttributeMutationKind::Full
+                        {
+                            return None;
+                        }
+                        let old_value = dom
+                            .with_node(node_id, |n| n.get_attribute(name).map(str::to_owned))
+                            .flatten();
+                        Some(
+                            obscura_render::AttributeStyleMutation {
+                                node: node_id,
+                                name: name.to_string(),
+                                old_value,
+                                new_value: None,
+                            }
+                            .into(),
+                        )
+                    })
+                } else {
+                    None
+                };
+                note_render_invalidation(&mut gs, Some(node_id), None, retained);
+            }
+        }
+        #[cfg(feature = "render")]
+        if matches!(name, "src" | "srcset" | "sizes" | "crossorigin") {
+            gs.render_resources.forget_html_image_request(node_id);
+        }
+        if existed {
+            if let Some(dom) = gs.dom.as_ref() {
+                dom.with_node_mut(node_id, |n| {
+                    if let NodeData::Element { attrs, .. } = &mut n.data {
+                        attrs.retain(|a| !a.qualified_name_eq(name));
+                    }
+                });
+                if name == "id" {
+                    dom.update_id_index(node_id, old_id.as_deref(), None);
+                }
+            }
+        }
+        true
+    }))
+    .unwrap_or_else(|_| {
+        tracing::error!("op_dom_remove_attribute panicked");
+        false
+    })
+}
+
+/// Fast-path `document.createElement(localName)` returning the numeric `NodeId` directly.
+#[op2(fast)]
+fn op_dom_create_element(state: &OpState, #[string] tag: &str, frame_id: u32) -> i32 {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let shared = frame_state(state, frame_id);
+        let gs = shared.borrow();
+        let Some(dom) = gs.dom.as_ref() else {
+            return -1;
+        };
+        dom.new_node(NodeData::Element {
+            name: html5ever::QualName::new(
+                None,
+                html5ever::ns!(html),
+                html5ever::LocalName::from(tag),
+            ),
+            attrs: vec![],
+            template_contents: None,
+            mathml_annotation_xml_integration_point: false,
+        })
+        .index() as i32
+    }))
+    .unwrap_or_else(|_| {
+        tracing::error!("op_dom_create_element panicked");
+        -1
+    })
+}
+
+/// Fast-path `document.createTextNode(text)` returning the numeric `NodeId` directly.
+#[op2(fast)]
+fn op_dom_create_text_node(state: &OpState, #[string] text: &str, frame_id: u32) -> i32 {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let shared = frame_state(state, frame_id);
+        let gs = shared.borrow();
+        let Some(dom) = gs.dom.as_ref() else {
+            return -1;
+        };
+        dom.new_node(NodeData::Text {
+            contents: text.to_string(),
+        })
+        .index() as i32
+    }))
+    .unwrap_or_else(|_| {
+        tracing::error!("op_dom_create_text_node panicked");
+        -1
+    })
+}
+
+/// Fast-path `textContent = str` for an empty element when no MutationObserver is active:
+/// if `parent_nid` has no children, creates and appends the text node (when non-empty) in a
+/// single Rust crossing and returns `1`; if `parent_nid` already has children, returns `0` so
+/// JS runs child removal; returns `-1` on error.
+#[op2(fast)]
+fn op_dom_set_text_if_empty(
+    state: &OpState,
+    parent_nid: u32,
+    #[string] text: &str,
+    frame_id: u32,
+) -> i32 {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let shared = frame_state(state, frame_id);
+        let mut gs = shared.borrow_mut();
+        let parent = NodeId::new(parent_nid);
+        let Some((has_children, connected)) = gs.dom.as_ref().and_then(|dom| {
+            let has_children = dom.with_node(parent, |n| n.first_child.is_some())?;
+            let connected = if !has_children && !text.is_empty() {
+                node_is_connected(dom, parent)
+            } else {
+                false
+            };
+            Some((has_children, connected))
+        }) else {
+            return -1;
+        };
+        if has_children {
+            return 0;
+        }
+        if text.is_empty() {
+            return 1;
+        }
+        let Some(text_id) = gs.dom.as_ref().map(|dom| {
+            dom.new_node(NodeData::Text {
+                contents: text.to_string(),
+            })
+        }) else {
+            return -1;
+        };
+        if connected {
+            gs.activity_generation = gs.activity_generation.wrapping_add(1);
+            #[cfg(feature = "render")]
+            {
+                let retained = if gs.prepared_render.is_some() {
+                    gs.dom.as_ref().and_then(|dom| {
+                        if dom.containing_shadow_root(parent).is_some() {
+                            return None;
+                        }
+                        Some(
+                            obscura_render::TreeStyleMutation::Insert {
+                                node: text_id,
+                                old_parent: None,
+                                new_parent: parent,
+                            }
+                            .into(),
+                        )
+                    })
+                } else {
+                    None
+                };
+                note_render_invalidation(&mut gs, Some(text_id), Some(parent), retained);
+            }
+        }
+        let Some(dom) = gs.dom.as_ref() else {
+            return -1;
+        };
+        dom.append_child(parent, text_id);
+        if dom.with_node(text_id, |n| n.parent).flatten() == Some(parent) {
+            1
+        } else {
+            -1
+        }
+    }))
+    .unwrap_or_else(|_| {
+        tracing::error!("op_dom_set_text_if_empty panicked");
+        -1
+    })
+}
+
+/// Fast-path `node.isConnected` avoiding `op_dom` string dispatch.
+#[op2(fast)]
+fn op_dom_is_connected(state: &OpState, nid: u32, frame_id: u32) -> bool {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let shared = frame_state(state, frame_id);
+        let gs = shared.borrow();
+        gs.dom
+            .as_ref()
+            .is_some_and(|dom| dom.is_connected(NodeId::new(nid)))
+    }))
+    .unwrap_or(false)
+}
+
+/// Fast-path `appendChild(parent, child)` when no live iframes require retirement.
+/// Returns `1` (mutated), `0` (rejected), or `-1` (caller must fall back to `op_dom`).
+#[op2(fast)]
+fn op_dom_append_child(state: &OpState, parent_nid: u32, child_nid: u32, frame_id: u32) -> i32 {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if !state
+            .borrow::<Rc<RefCell<RealmStates>>>()
+            .borrow()
+            .frame_contexts
+            .is_empty()
+        {
+            return -1;
+        }
+        let shared = frame_state(state, frame_id);
+        let mut gs = shared.borrow_mut();
+        let parent = NodeId::new(parent_nid);
+        let child = NodeId::new(child_nid);
+        let Some((connected, actual_change, old_parent)) = gs.dom.as_ref().and_then(|dom| {
+            dom.with_node(parent, |_| ())?;
+            let old_parent = dom.with_node(child, |n| n.parent)?;
+            let already_last = old_parent == Some(parent)
+                && dom.with_node(parent, |n| n.last_child) == Some(Some(child));
+            let actual_change = !already_last
+                || dom.has_cssom_stylesheet(parent)
+                || dom.has_cssom_stylesheet(child);
+            let connected = if actual_change {
+                node_is_connected(dom, parent) || node_is_connected(dom, child)
+            } else {
+                false
+            };
+            Some((connected, actual_change, old_parent))
+        }) else {
+            return 0;
+        };
+        let invalidate = connected && actual_change;
+        if invalidate {
+            gs.activity_generation = gs.activity_generation.wrapping_add(1);
+        }
+        #[cfg(feature = "render")]
+        {
+            if old_parent.is_some() {
+                let reset_nodes: HashSet<NodeId> = gs
+                    .dom
+                    .as_ref()
+                    .map(|dom| {
+                        let mut set = HashSet::new();
+                        set.insert(child);
+                        if dom.with_node(child, |n| n.first_child.is_some()).unwrap_or(false) {
+                            set.extend(dom.descendants(child));
+                        }
+                        set
+                    })
+                    .unwrap_or_default();
+                if !reset_nodes.is_empty() {
+                    gs.element_scroll_offsets
+                        .retain(|node, _| !reset_nodes.contains(node));
+                    gs.scroll_generation = gs.scroll_generation.wrapping_add(1);
+                    if invalidate {
+                        gs.animation_timeline.remove_subtree(reset_nodes.iter());
+                    }
+                }
+            }
+            if invalidate {
+                let retained = if gs.prepared_render.is_some() {
+                    gs.dom.as_ref().and_then(|dom| {
+                        if dom.containing_shadow_root(parent).is_some() {
+                            return None;
+                        }
+                        Some(
+                            obscura_render::TreeStyleMutation::Insert {
+                                node: child,
+                                old_parent,
+                                new_parent: parent,
+                            }
+                            .into(),
+                        )
+                    })
+                } else {
+                    None
+                };
+                note_render_invalidation(&mut gs, Some(child), Some(parent), retained);
+            }
+        }
+        #[cfg(not(feature = "render"))]
+        let _ = old_parent;
+        let Some(dom) = gs.dom.as_ref() else {
+            return 0;
+        };
+        dom.append_child(parent, child);
+        if dom.with_node(child, |n| n.parent).flatten() == Some(parent) {
+            1
+        } else {
+            0
+        }
+    }))
+    .unwrap_or_else(|_| {
+        tracing::error!("op_dom_append_child panicked");
+        0
+    })
+}
+
+/// Fast-path `removeChild(child)` when no live iframes require retirement.
+/// Returns `1` (removed), `0` (rejected), or `-1` (caller must fall back to `op_dom`).
+#[op2(fast)]
+fn op_dom_remove_child(state: &OpState, child_nid: u32, frame_id: u32) -> i32 {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if !state
+            .borrow::<Rc<RefCell<RealmStates>>>()
+            .borrow()
+            .frame_contexts
+            .is_empty()
+        {
+            return -1;
+        }
+        let shared = frame_state(state, frame_id);
+        let mut gs = shared.borrow_mut();
+        let child = NodeId::new(child_nid);
+        let Some((old_parent, connected)) = gs.dom.as_ref().map(|dom| {
+            let old_parent = dom.with_node(child, |n| n.parent).flatten();
+            let connected = if old_parent.is_some() {
+                node_is_connected(dom, child)
+            } else {
+                false
+            };
+            (old_parent, connected)
+        }) else {
+            return 0;
+        };
+        let had_parent = old_parent.is_some();
+        let invalidate = connected && had_parent;
+        if invalidate {
+            gs.activity_generation = gs.activity_generation.wrapping_add(1);
+        }
+        #[cfg(feature = "render")]
+        {
+            if !gs.element_scroll_offsets.is_empty() || invalidate {
+                let mut reset_nodes = HashSet::new();
+                reset_nodes.insert(child);
+                if let Some(dom) = gs.dom.as_ref() {
+                    if dom.with_node(child, |n| n.first_child.is_some()).unwrap_or(false) {
+                        reset_nodes.extend(dom.descendants(child));
+                    }
+                }
+                if !gs.element_scroll_offsets.is_empty() {
+                    gs.element_scroll_offsets
+                        .retain(|node, _| !reset_nodes.contains(node));
+                }
+                gs.scroll_generation = gs.scroll_generation.wrapping_add(1);
+                if invalidate {
+                    gs.animation_timeline.remove_subtree(reset_nodes.iter());
+                }
+            }
+            if invalidate {
+                let retained = if gs.prepared_render.is_some() {
+                    gs.dom.as_ref().and_then(|dom| {
+                        if dom.containing_shadow_root(child).is_some() {
+                            return None;
+                        }
+                        let parent = old_parent?;
+                        Some(
+                            obscura_render::TreeStyleMutation::Remove {
+                                node: child,
+                                old_parent: parent,
+                            }
+                            .into(),
+                        )
+                    })
+                } else {
+                    None
+                };
+                note_render_invalidation(&mut gs, None, old_parent, retained);
+            }
+        }
+        let Some(dom) = gs.dom.as_ref() else {
+            return 0;
+        };
+        dom.remove_child(child);
+        if had_parent && dom.with_node(child, |n| n.parent.is_none()).unwrap_or(false) {
+            1
+        } else {
+            0
+        }
+    }))
+    .unwrap_or_else(|_| {
+        tracing::error!("op_dom_remove_child panicked");
+        0
+    })
+}
+
+/// Fast-path `insertBefore(new_node, ref_node)` preserving `DomTree::insert_before(ref_node, new_node)`
+/// argument order when no live iframes require retirement.
+#[op2(fast)]
+fn op_dom_insert_before(state: &OpState, new_nid: u32, ref_nid: u32, frame_id: u32) -> i32 {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if !state
+            .borrow::<Rc<RefCell<RealmStates>>>()
+            .borrow()
+            .frame_contexts
+            .is_empty()
+        {
+            return -1;
+        }
+        let shared = frame_state(state, frame_id);
+        let mut gs = shared.borrow_mut();
+        let new_node = NodeId::new(new_nid);
+        let ref_node = NodeId::new(ref_nid);
+        let Some((expected_parent, old_parent, connected, actual_change)) =
+            gs.dom.as_ref().and_then(|dom| {
+                let old_parent = dom.with_node(new_node, |n| n.parent)?;
+                let (expected_parent, ref_prev) =
+                    dom.with_node(ref_node, |n| (n.parent, n.prev_sibling))?;
+                let Some(ref_parent) = expected_parent else {
+                    return Some((None, old_parent, false, false));
+                };
+                let already_before = ref_prev == Some(new_node);
+                let actual_change = new_node != ref_node
+                    && (!already_before
+                        || dom.has_cssom_stylesheet(ref_parent)
+                        || dom.has_cssom_stylesheet(new_node));
+                let connected = if actual_change {
+                    node_is_connected(dom, ref_parent) || node_is_connected(dom, new_node)
+                } else {
+                    false
+                };
+                Some((Some(ref_parent), old_parent, connected, actual_change))
+            })
+        else {
+            return 0;
+        };
+        let invalidate = connected && actual_change;
+        if invalidate {
+            gs.activity_generation = gs.activity_generation.wrapping_add(1);
+        }
+        #[cfg(feature = "render")]
+        {
+            if old_parent.is_some() {
+                let mut reset_nodes = HashSet::new();
+                reset_nodes.insert(new_node);
+                if let Some(dom) = gs.dom.as_ref() {
+                    if dom.with_node(new_node, |n| n.first_child.is_some()).unwrap_or(false) {
+                        reset_nodes.extend(dom.descendants(new_node));
+                    }
+                }
+                if !gs.element_scroll_offsets.is_empty() {
+                    gs.element_scroll_offsets
+                        .retain(|node, _| !reset_nodes.contains(node));
+                }
+                gs.scroll_generation = gs.scroll_generation.wrapping_add(1);
+                if invalidate {
+                    gs.animation_timeline.remove_subtree(reset_nodes.iter());
+                }
+            }
+            if invalidate {
+                let retained = if gs.prepared_render.is_some() {
+                    gs.dom.as_ref().and_then(|dom| {
+                        if dom.containing_shadow_root(new_node).is_some() {
+                            return None;
+                        }
+                        let new_parent = expected_parent?;
+                        Some(
+                            obscura_render::TreeStyleMutation::Insert {
+                                node: new_node,
+                                old_parent,
+                                new_parent,
+                            }
+                            .into(),
+                        )
+                    })
+                } else {
+                    None
+                };
+                note_render_invalidation(&mut gs, Some(new_node), expected_parent, retained);
+            }
+        }
+        #[cfg(not(feature = "render"))]
+        let _ = old_parent;
+        let Some(dom) = gs.dom.as_ref() else {
+            return 0;
+        };
+        dom.insert_before(ref_node, new_node);
+        if expected_parent.is_some()
+            && dom.with_node(new_node, |n| n.parent).flatten() == expected_parent
+        {
+            1
+        } else {
+            0
+        }
+    }))
+    .unwrap_or_else(|_| {
+        tracing::error!("op_dom_insert_before panicked");
+        0
+    })
+}
+
+/// True when `nid` has at least one direct element child (so descendant element queries may match).
+#[op2(fast)]
+fn op_dom_has_element_child(state: &OpState, nid: u32, frame_id: u32) -> bool {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let shared = frame_state(state, frame_id);
+        let gs = shared.borrow();
+        let Some(dom) = gs.dom.as_ref() else {
+            return false;
+        };
+        let mut cursor = dom.with_node(NodeId::new(nid), |n| n.first_child).flatten();
+        while let Some(child_id) = cursor {
+            let Some((is_elem, next)) =
+                dom.with_node(child_id, |n| (n.is_element(), n.next_sibling))
+            else {
+                break;
+            };
+            if is_elem {
+                return true;
+            }
+            cursor = next;
+        }
+        false
+    }))
+    .unwrap_or(true)
+}
+
+/// True when `nid` or any descendant carries a window-named attribute (`id` or eligible `name`).
+#[op2(fast)]
+fn op_dom_has_window_named(state: &OpState, nid: u32, frame_id: u32) -> bool {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let shared = frame_state(state, frame_id);
+        let gs = shared.borrow();
+        let Some(dom) = gs.dom.as_ref() else {
+            return false;
+        };
+        let root = NodeId::new(nid);
+        let Some((root_named, first_child)) = dom.with_node(root, |n| {
+            let names = window_named_attributes(n);
+            (names[0].is_some() || names[1].is_some(), n.first_child)
+        }) else {
+            return false;
+        };
+        if root_named {
+            return true;
+        }
+        let Some(first) = first_child else {
+            return false;
+        };
+        // Fast check for a single text/comment child (common for leaf elements).
+        if dom
+            .with_node(first, |n| !n.is_element() && n.next_sibling.is_none() && n.first_child.is_none())
+            .unwrap_or(false)
+        {
+            return false;
+        }
+        for node in dom.descendants(root) {
+            if dom
+                .with_node(node, |n| {
+                    let names = window_named_attributes(n);
+                    names[0].is_some() || names[1].is_some()
+                })
+                .unwrap_or(false)
+            {
+                return true;
+            }
+        }
+        false
+    }))
+    .unwrap_or(true)
+}
+
+/// Fast-path `document.querySelector(selector)` returning the numeric `NodeId` or `-1`.
+#[op2(fast)]
+fn op_dom_query_selector(state: &OpState, #[string] selector: &str, frame_id: u32) -> i32 {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let shared = frame_state(state, frame_id);
+        let gs = shared.borrow();
+        let Some(dom) = gs.dom.as_ref() else {
+            return -1;
+        };
+        dom.query_selector(selector)
+            .ok()
+            .flatten()
+            .map_or(-1, |id| id.index() as i32)
+    }))
+    .unwrap_or(-1)
+}
+
+/// Batched host metadata for `globalThis.__obscura_init()`, replacing ~12 per-field
+/// `op_dom` / JSON / CSS-selector queries with one FFI call and one DOM pass.
+/// Array layout:
+/// `[0] context_id`, `[1] scripting_enabled`, `[2] sandbox_opaque_origin`,
+/// `[3] media_prefs_default`, `[4] fingerprint_seed`, `[5] document_nid`,
+/// `[6] time_origin`, `[7] has_preload_scripts`, `[8] has_window_named`,
+/// `[9] has_img_handlers`, `[10] has_iframes`.
+#[op2]
+fn op_page_init_info<'s, 'i>(
+    scope: &mut v8::PinScope<'s, 'i>,
+    state: &OpState,
+    frame_id: u32,
+) -> v8::Local<'s, v8::Array> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let registry = state.borrow::<Rc<RefCell<RealmStates>>>().borrow();
+        let context_id = registry.context_for_frame(frame_id).map_or(-1.0, f64::from);
+        let has_preload_scripts = !registry.frame_preload_scripts.is_empty();
+        drop(registry);
+
+        let shared = frame_state(state, frame_id);
+        let gs = shared.borrow();
+        let scripting_enabled = gs.scripting_enabled;
+        let sandbox_opaque_origin = gs.sandbox_opaque_origin;
+        let media_prefs_default = gs.media_preferences.get() == DevicePreferences::default();
+        let fingerprint_seed = fingerprint_seed();
+        let time_origin = gs.navigation_timing.time_origin;
+
+        let (document_nid, has_window_named, has_img_handlers, has_iframes) =
+            if let Some(dom) = gs.dom.as_ref() {
+                let doc = dom.document();
+                let mut named = false;
+                let mut img_handlers = false;
+                let mut iframes = false;
+                for nid in dom.descendants(doc) {
+                    dom.with_node(nid, |node| {
+                        if !named {
+                            let names = window_named_attributes(node);
+                            if names[0].is_some() || names[1].is_some() {
+                                named = true;
+                            }
+                        }
+                        if let Some(tag) = node.as_element() {
+                            if !iframes
+                                && tag.local.as_ref() == "iframe"
+                                && tag.ns.as_ref() == "http://www.w3.org/1999/xhtml"
+                            {
+                                iframes = true;
+                            } else if !img_handlers
+                                && tag.local.as_ref() == "img"
+                                && (node.get_attribute("onload").is_some()
+                                    || node.get_attribute("onerror").is_some())
+                            {
+                                img_handlers = true;
+                            }
+                        }
+                    });
+                    if named && img_handlers && iframes {
+                        break;
+                    }
+                }
+                (doc.index() as i32, named, img_handlers, iframes)
+            } else {
+                (-1, false, false, false)
+            };
+
+        let arr = v8::Array::new(scope, 11);
+        let v0 = v8::Number::new(scope, context_id);
+        let v1 = v8::Boolean::new(scope, scripting_enabled);
+        let v2 = v8::Boolean::new(scope, sandbox_opaque_origin);
+        let v3 = v8::Boolean::new(scope, media_prefs_default);
+        let v4 = v8::Number::new(scope, fingerprint_seed);
+        let v5 = v8::Integer::new(scope, document_nid);
+        let v6 = v8::Number::new(scope, time_origin);
+        let v7 = v8::Boolean::new(scope, has_preload_scripts);
+        let v8_val = v8::Boolean::new(scope, has_window_named);
+        let v9 = v8::Boolean::new(scope, has_img_handlers);
+        let v10 = v8::Boolean::new(scope, has_iframes);
+        arr.set_index(scope, 0, v0.into());
+        arr.set_index(scope, 1, v1.into());
+        arr.set_index(scope, 2, v2.into());
+        arr.set_index(scope, 3, v3.into());
+        arr.set_index(scope, 4, v4.into());
+        arr.set_index(scope, 5, v5.into());
+        arr.set_index(scope, 6, v6.into());
+        arr.set_index(scope, 7, v7.into());
+        arr.set_index(scope, 8, v8_val.into());
+        arr.set_index(scope, 9, v9.into());
+        arr.set_index(scope, 10, v10.into());
+        arr
+    }))
+    .unwrap_or_else(|_| v8::Array::new(scope, 0))
+}
+
+/// Fast-path `document.title` avoiding CSS selector parsing and JSON serialization.
+#[op2]
+#[string]
+fn op_dom_document_title(state: &OpState, frame_id: u32) -> String {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let shared = frame_state(state, frame_id);
+        let gs = shared.borrow();
+        let Some(dom) = gs.dom.as_ref() else {
+            return String::new();
+        };
+        let is_title = |node: &obscura_dom::Node| {
+            node.as_element()
+                .is_some_and(|name| name.local.as_ref() == "title")
+        };
+        // Fast path: document -> html -> head -> title
+        let fast_title = dom
+            .find_child(dom.document(), |n| {
+                n.as_element()
+                    .is_some_and(|name| name.local.as_ref() == "html")
+            })
+            .and_then(|html| {
+                dom.find_child(html, |n| {
+                    n.as_element()
+                        .is_some_and(|name| name.local.as_ref() == "head")
+                })
+            })
+            .and_then(|head| dom.find_child(head, is_title));
+        let title_id = fast_title.or_else(|| {
+            dom.descendants(dom.document())
+                .into_iter()
+                .find(|&nid| dom.with_node(nid, is_title).unwrap_or(false))
+        });
+        let Some(title_id) = title_id else {
+            return String::new();
+        };
+        let raw = dom.text_content(title_id);
+        let mut out = String::with_capacity(raw.len());
+        let mut first = true;
+        for part in raw
+            .split(|ch| matches!(ch, '\t' | '\n' | '\u{000C}' | '\r' | ' '))
+            .filter(|part| !part.is_empty())
+        {
+            if !first {
+                out.push(' ');
+            }
+            first = false;
+            out.push_str(part);
+        }
+        out
+    }))
+    .unwrap_or_default()
+}
+/// Fast-path `document.querySelectorAll(selector)` returning a `v8::Array` of `i32` node IDs directly.
+#[op2]
+fn op_dom_query_selector_all<'s, 'i>(
+    scope: &mut v8::PinScope<'s, 'i>,
+    state: &OpState,
+    #[string] selector: &str,
+    frame_id: u32,
+) -> v8::Local<'s, v8::Array> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let shared = frame_state(state, frame_id);
+        let gs = shared.borrow();
+        let Some(dom) = gs.dom.as_ref() else {
+            return v8::Array::new(scope, 0);
+        };
+        let Ok(ids) = dom.query_selector_all(selector) else {
+            return v8::Array::new(scope, 0);
+        };
+        let arr = v8::Array::new(scope, ids.len() as i32);
+        for (i, id) in ids.iter().enumerate() {
+            let val = v8::Integer::new(scope, id.index() as i32);
+            arr.set_index(scope, i as u32, val.into());
+        }
+        arr
+    }))
+    .unwrap_or_else(|_| v8::Array::new(scope, 0))
+}
+
 #[op2]
 #[string]
 fn op_dom(
@@ -4799,8 +5744,7 @@ fn op_runtime_events_enabled(state: &OpState) -> bool {
         .runtime_events_enabled
 }
 
-#[op2(fast)]
-fn op_fingerprint_seed() -> f64 {
+fn fingerprint_seed() -> f64 {
     static SEED: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
     SEED.get_or_init(|| {
         match std::env::var("OBSCURA_FINGERPRINT_SEED") {
@@ -4815,6 +5759,11 @@ fn op_fingerprint_seed() -> f64 {
         tracing::warn!("Ignoring invalid OBSCURA_FINGERPRINT_SEED; expected an unsigned 32-bit decimal integer");
         None
     }).map_or(-1.0, f64::from)
+}
+
+#[op2(fast)]
+fn op_fingerprint_seed() -> f64 {
+    fingerprint_seed()
 }
 
 pub(crate) fn record_uncaught_exception(
@@ -10971,6 +11920,22 @@ pub fn build_extension() -> Extension {
         op_dom_plain_subtree(),
         op_dom_text_content(),
         op_dom_contains(),
+        op_dom_get_attribute(),
+        op_dom_set_attribute(),
+        op_dom_remove_attribute(),
+        op_dom_create_element(),
+        op_dom_create_text_node(),
+        op_dom_set_text_if_empty(),
+        op_dom_is_connected(),
+        op_dom_append_child(),
+        op_dom_remove_child(),
+        op_dom_insert_before(),
+        op_dom_has_element_child(),
+        op_dom_has_window_named(),
+        op_dom_query_selector(),
+        op_dom_query_selector_all(),
+        op_page_init_info(),
+        op_dom_document_title(),
         op_form_owner(),
         op_form_cache_buffer(),
         op_create_select_allocator(),

@@ -1060,6 +1060,12 @@ impl ObscuraJsRuntime {
             (runtime, isolate_handle, heap_limit_state)
         };
 
+        // Take the op table before any page script can run, and drop the global
+        // that exposed it in the same step. The isolate is already entered by
+        // `JsRuntime::new`, so run directly without re-entering.
+        let mut runtime = runtime;
+        let ops_handoff = Self::take_ops_handoff_entered(&mut runtime);
+
         let mut instance = ObscuraJsRuntime {
             state,
             object_store: HashMap::new(),
@@ -1076,13 +1082,10 @@ impl ObscuraJsRuntime {
             module_evaluations: HashMap::new(),
             loaded_module_specifiers,
             evaluated_module_specifiers: HashMap::new(),
-            ops_handoff: None,
+            ops_handoff,
             pending_cdp_evaluations: HashMap::new(),
             js_runtime: runtime,
         };
-        // Take the op table before any page script can run, and drop the global
-        // that exposed it in the same step.
-        instance.ops_handoff = instance.take_ops_handoff();
         #[cfg(test)]
         instance.expose_ops_for_tests();
 
@@ -1141,12 +1144,13 @@ impl ObscuraJsRuntime {
     /// has bound the ops, this removes the public globals (`Deno`, the handoff
     /// and deno_core's `__bootstrap`) before page code can run, leaving the
     /// handoff as the host's only route to child realms.
-    fn take_ops_handoff(&mut self) -> Option<deno_core::v8::Global<deno_core::v8::Value>> {
+    fn take_ops_handoff_entered(
+        runtime: &mut JsRuntime,
+    ) -> Option<deno_core::v8::Global<deno_core::v8::Value>> {
         use deno_core::v8;
 
-        let main = self.runtime().main_context();
-        let mut entered = self.runtime();
-        let isolate = entered.v8_isolate();
+        let main = runtime.main_context();
+        let isolate = runtime.v8_isolate();
         v8::scope!(let scope, isolate);
         let context = v8::Local::new(scope, main);
         let scope = &mut v8::ContextScope::new(scope, context);
@@ -3460,20 +3464,68 @@ impl ObscuraJsRuntime {
     /// have been set. Must be called once per page setup, after all set_* methods.
     pub fn run_page_init(&mut self) {
         self.state.borrow_mut().navigation_timing.record("domLoading");
-        let _ = self.execute_script_with_timeout(
-            "<obscura:page-init>",
-            "globalThis.__obscura_init();",
-            std::time::Duration::from_secs(5),
-        );
+        let _ = self.call_page_init(false);
     }
 
     /// An interrupted document can expose its DOM without starting author frames.
     pub fn run_incomplete_page_init(&mut self) {
-        let _ = self.execute_script_with_timeout(
-            "<obscura:page-init>",
-            "globalThis.__documentReadyState__='loading';globalThis.__obscura_init(true);",
-            std::time::Duration::from_secs(5),
-        );
+        let _ = self.call_page_init(true);
+    }
+
+    fn call_page_init(&mut self, incomplete: bool) -> Result<(), String> {
+        let watchdog = self.arm_watchdog(std::time::Duration::from_secs(5));
+        self.begin_javascript_task();
+        let result: Result<(), String> = (|| {
+            let mut entered = self.runtime();
+            let context = entered.main_context();
+            let isolate = entered.v8_isolate();
+            v8::scope!(let scope, isolate);
+            let context = v8::Local::new(scope, context);
+            let scope = &mut v8::ContextScope::new(scope, context);
+            v8::tc_scope!(let tc_scope, scope);
+            let global = context.global(tc_scope);
+            if incomplete {
+                if let (Some(k), Some(v)) = (
+                    v8::String::new(tc_scope, "__documentReadyState__"),
+                    v8::String::new(tc_scope, "loading"),
+                ) {
+                    global.set(tc_scope, k.into(), v.into());
+                }
+            }
+            let Some(init_key) = v8::String::new(tc_scope, "__obscura_init") else {
+                return Err("JS error: init key allocation failed".to_string());
+            };
+            let Some(init_val) = global.get(tc_scope, init_key.into()) else {
+                return Ok(());
+            };
+            let Ok(init_fn) = v8::Local::<v8::Function>::try_from(init_val) else {
+                return Ok(());
+            };
+            let call_res = if incomplete {
+                let arg = v8::Boolean::new(tc_scope, true);
+                init_fn.call(tc_scope, global.into(), &[arg.into()])
+            } else {
+                init_fn.call(tc_scope, global.into(), &[])
+            };
+            if call_res.is_none() {
+                if tc_scope.is_execution_terminating() {
+                    tc_scope.cancel_terminate_execution();
+                    return Ok(());
+                }
+                return match tc_scope.exception() {
+                    Some(exception) => {
+                        let error =
+                            deno_core::error::JsError::from_v8_exception(tc_scope, exception);
+                        Err(format!("JS error: {error}"))
+                    }
+                    None => Err("JS error: __obscura_init failed".to_string()),
+                };
+            }
+            tc_scope.perform_microtask_checkpoint();
+            Ok(())
+        })();
+        self.disarm_watchdog(watchdog);
+        self.finish_heap_checked(result)
     }
 
     pub fn document_is_incomplete(&self) -> bool {
@@ -3510,10 +3562,8 @@ impl ObscuraJsRuntime {
         self.service_render_resources();
         self.begin_javascript_task();
         let wrapped = Self::wrap_expression(expression);
-        let result = self
-            .execute_runtime_script("<eval>", wrapped)
-            .map_err(|e| format!("JS error: {}", e))?;
-        self.v8_to_json(result)
+        self.execute_and_to_json("<eval>", &wrapped)
+            .map_err(|e| format!("JS error: {}", e))
     }
 
     /// Evaluate a script without converting an exception into a null result.
@@ -3521,8 +3571,68 @@ impl ObscuraJsRuntime {
         #[cfg(feature = "render")]
         self.service_render_resources();
         self.begin_javascript_task();
-        let result = self.execute_runtime_script("<eval-script>", script.to_owned())?;
-        self.v8_to_json(result)
+        self.execute_and_to_json("<eval-script>", script)
+    }
+
+    fn execute_and_to_json(
+        &mut self,
+        name: &'static str,
+        source: &str,
+    ) -> Result<serde_json::Value, String> {
+        let result: Result<serde_json::Value, String> = (|| {
+            let mut entered = self.runtime();
+            let context = entered.main_context();
+            let isolate = entered.v8_isolate();
+            v8::scope!(let scope, isolate);
+            let context = v8::Local::new(scope, context);
+            let scope = &mut v8::ContextScope::new(scope, context);
+            v8::tc_scope!(let tc_scope, scope);
+            let src = v8::String::new(tc_scope, source)
+                .ok_or_else(|| "source allocation failed".to_string())?;
+            let origin_name = v8::String::new(tc_scope, name)
+                .ok_or_else(|| "origin allocation failed".to_string())?;
+            let origin = v8::ScriptOrigin::new(
+                tc_scope,
+                origin_name.into(),
+                0,
+                0,
+                false,
+                0,
+                None,
+                false,
+                false,
+                false,
+                None,
+            );
+            let Some(script) = v8::Script::compile(tc_scope, src, Some(&origin)) else {
+                if tc_scope.is_execution_terminating() {
+                    tc_scope.cancel_terminate_execution();
+                    return Err("Uncaught Error: execution terminated".to_string());
+                }
+                return Err(match tc_scope.exception() {
+                    Some(exception) => {
+                        deno_core::error::JsError::from_v8_exception(tc_scope, exception)
+                            .to_string()
+                    }
+                    None => "script compilation failed".to_string(),
+                });
+            };
+            let Some(local) = script.run(tc_scope) else {
+                if tc_scope.is_execution_terminating() {
+                    tc_scope.cancel_terminate_execution();
+                    return Err("Uncaught Error: execution terminated".to_string());
+                }
+                return Err(match tc_scope.exception() {
+                    Some(exception) => {
+                        deno_core::error::JsError::from_v8_exception(tc_scope, exception)
+                            .to_string()
+                    }
+                    None => "script execution failed".to_string(),
+                });
+            };
+            Ok(Self::local_v8_to_json(tc_scope, local))
+        })();
+        self.finish_heap_checked(result)
     }
 
     /// Read host history metadata without invoking author-defined JSON hooks.
@@ -5712,20 +5822,26 @@ impl ObscuraJsRuntime {
         let context = entered.main_context();
         v8::scope_with_context!(scope, entered.v8_isolate(), context);
         let local = deno_core::v8::Local::new(scope, result);
+        Ok(Self::local_v8_to_json(scope, local))
+    }
 
+    fn local_v8_to_json(
+        scope: &mut v8::PinScope<'_, '_>,
+        local: v8::Local<'_, v8::Value>,
+    ) -> serde_json::Value {
         if local.is_undefined() || local.is_null() {
-            return Ok(serde_json::Value::Null);
+            return serde_json::Value::Null;
         }
         if local.is_boolean() {
-            return Ok(serde_json::Value::Bool(local.boolean_value(scope)));
+            return serde_json::Value::Bool(local.boolean_value(scope));
         }
         if local.is_number() {
             let n = local.number_value(scope).unwrap_or(0.0);
-            return Ok(serde_json::json!(n));
+            return serde_json::json!(n);
         }
         if local.is_string() {
             let s = local.to_rust_string_lossy(scope);
-            return Ok(serde_json::Value::String(s));
+            return serde_json::Value::String(s);
         }
 
         // The page can replace globalThis.JSON or its stringify method.
@@ -5733,13 +5849,13 @@ impl ObscuraJsRuntime {
             v8::tc_scope!(let scope, scope);
             if let Some(json) = v8::json::stringify(scope, local) {
                 if let Ok(value) = serde_json::from_str(&json.to_rust_string_lossy(scope)) {
-                    return Ok(value);
+                    return value;
                 }
             }
         }
 
         let s = local.to_rust_string_lossy(scope);
-        Ok(serde_json::Value::String(s))
+        serde_json::Value::String(s)
     }
 
     fn finish_cdp_result(
