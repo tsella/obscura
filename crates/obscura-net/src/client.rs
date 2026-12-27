@@ -170,11 +170,15 @@ impl Response {
     }
 
     pub fn header(&self, name: &str) -> Option<&str> {
-        self.headers.get(&name.to_lowercase()).map(|s| s.as_str())
+        if name.bytes().all(|b| b.is_ascii() && !b.is_ascii_uppercase()) {
+            self.headers.get(name).map(|s| s.as_str())
+        } else {
+            self.headers.get(&name.to_lowercase()).map(|s| s.as_str())
+        }
     }
 
     pub fn content_type(&self) -> Option<&str> {
-        self.header("content-type")
+        self.headers.get("content-type").map(|s| s.as_str())
     }
 
     pub fn is_html(&self) -> bool {
@@ -620,7 +624,10 @@ impl ResponseCapturePolicy {
     pub fn new(max_body_bytes: usize, allowed_mime_prefixes: Vec<String>) -> Self {
         Self {
             max_body_bytes,
-            allowed_mime_prefixes,
+            allowed_mime_prefixes: allowed_mime_prefixes
+                .into_iter()
+                .map(|prefix| prefix.to_ascii_lowercase())
+                .collect(),
         }
     }
 
@@ -646,18 +653,14 @@ impl ResponseCapturePolicy {
         let Some(raw) = content_type else {
             return false;
         };
-        let mime = raw
-            .split(';')
-            .next()
-            .unwrap_or("")
-            .trim()
-            .to_ascii_lowercase();
+        let mime = raw.split(';').next().unwrap_or("").trim();
         if mime.is_empty() {
             return false;
         }
-        self.allowed_mime_prefixes
-            .iter()
-            .any(|prefix| mime.starts_with(&prefix.to_ascii_lowercase()))
+        self.allowed_mime_prefixes.iter().any(|prefix| {
+            mime.get(..prefix.len())
+                .is_some_and(|head| head.eq_ignore_ascii_case(prefix))
+        })
     }
 
     /// Produces a bounded copy of `resp` for passive observers without cloning
