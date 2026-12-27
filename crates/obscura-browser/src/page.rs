@@ -312,7 +312,7 @@ pub struct Page {
     /// Monotonic origin for the current document's CSS animation timeline.
     /// It is reset once author styles are installed, so stylesheet download
     /// latency does not incorrectly advance newly-created animations.
-    document_timeline_origin: std::time::Instant,
+    pub(crate) document_timeline_origin: std::time::Instant,
     navigation_timing: NavigationTiming,
     pending_load_deadline: Option<tokio::time::Instant>,
     navigation_blocked: bool,
@@ -378,6 +378,8 @@ pub struct Page {
     /// `Page.navigate` at commit time, as Chrome does, instead of after the
     /// full load.
     navigation_commit_notifier: Option<Box<dyn FnOnce() + Send>>,
+    #[cfg(feature = "layout")]
+    pub(crate) cached_agent_layout: std::cell::RefCell<Option<crate::agent_hooks::CachedAgentLayout>>,
     #[cfg(feature = "stealth")]
     pub stealth_client: Option<Arc<StealthHttpClient>>,
 }
@@ -1531,6 +1533,8 @@ impl Page {
             suspended_console_messages: Vec::new(),
             callbacks: Arc::new(CallbackRegistry::new()),
             navigation_commit_notifier: None,
+            #[cfg(feature = "layout")]
+            cached_agent_layout: std::cell::RefCell::new(None),
             #[cfg(feature = "stealth")]
             stealth_client,
         }
@@ -4115,6 +4119,10 @@ impl Page {
         self.suspended_started_script_ids.clear();
         self.suspended_cdp_object_state = obscura_js::runtime::CdpObjectState::default();
         self.dom = Some(dom);
+        #[cfg(feature = "layout")]
+        {
+            self.cached_agent_layout.borrow_mut().take();
+        }
         self.lifecycle = LifecycleState::Failed;
         self.document_timeline_origin = std::time::Instant::now();
         self.navigation_timing.record("domLoading");
@@ -4783,6 +4791,10 @@ impl Page {
         self.url = Some(if response.redirected_from.is_empty() { url.clone() } else { response.url.clone() });
         self.referrer = referrer.to_string();
         self.dom = Some(dom);
+        #[cfg(feature = "layout")]
+        {
+            self.cached_agent_layout.borrow_mut().take();
+        }
         self.init_js();
         // The new document is installed: this is the commit point. Run any
         // one-shot observer now, before parser-blocking scripts and
@@ -5117,6 +5129,10 @@ impl Page {
         self.dom = Some(parse_html(
             "<html><head></head><body></body></html>",
         ));
+        #[cfg(feature = "layout")]
+        {
+            self.cached_agent_layout.borrow_mut().take();
+        }
         self.title = String::new();
         self.content_type.clear();
         self.lifecycle = LifecycleState::Loaded;

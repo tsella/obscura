@@ -1,6 +1,6 @@
 //! Native Rust agent hooks on [`crate::Page`] eliminating CDP JSON/WebSocket overhead.
 //!
-//! Provides native interactive DOM reference extraction (with optional pure-layout
+//! Provides native interactive DOM reference extraction (with cached pure-layout
 //! bounding boxes), trusted `PointerEvent` + `MouseEvent` dispatch with `elementFromPoint`
 //! hit-testing, framework-compatible input/select mutation, event-driven network + DOM
 //! quiescence barriers, and in-memory cookie/storage hydration & export.
@@ -9,11 +9,22 @@ use std::collections::HashMap;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
+use obscura_dom::tree::Attribute;
 use obscura_dom::{DomTree, NodeData, NodeId};
 use obscura_net::{CookieInfo, ResponseCapturePolicy};
 use serde::{Deserialize, Serialize};
 
 use crate::Page;
+
+/// Cached pure-layout snapshot owned by [`Page`], keyed by document timeline
+/// origin, backing node-buffer address, node count, mutation generation,
+/// stylesheet generation, and viewport dimensions so repeated
+/// `collect_dom_refs` calls on an unchanged DOM pay zero relayout cost.
+#[cfg(feature = "layout")]
+pub(crate) struct CachedAgentLayout {
+    key: (Instant, usize, usize, u64, u64, u32, u32),
+    layout: obscura_render::DomLayout,
+}
 
 /// Viewport-relative CSS pixel bounding box for a DOM element.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -124,176 +135,214 @@ pub struct PointerDispatchResult {
     pub dispatched: bool,
 }
 
-fn attr_value(attrs: &[(String, String)], name: &str) -> Option<String> {
+#[inline]
+fn attr_value_raw<'a>(attrs: &'a [Attribute], name: &str) -> Option<&'a str> {
     attrs
         .iter()
-        .find(|(k, _)| k.eq_ignore_ascii_case(name))
-        .map(|(_, v)| v.clone())
+        .find(|a| a.name.local.as_ref().eq_ignore_ascii_case(name))
+        .map(|a| a.value.as_ref())
 }
 
-fn has_attr(attrs: &[(String, String)], name: &str) -> bool {
-    attrs.iter().any(|(k, _)| k.eq_ignore_ascii_case(name))
+#[inline]
+fn has_attr_raw(attrs: &[Attribute], name: &str) -> bool {
+    attrs
+        .iter()
+        .any(|a| a.name.local.as_ref().eq_ignore_ascii_case(name))
 }
 
-fn is_password_control(tag: &str, attrs: &[(String, String)]) -> bool {
+#[inline]
+fn is_password_control_raw(tag: &str, attrs: &[Attribute]) -> bool {
     if !tag.eq_ignore_ascii_case("input") {
         return false;
     }
-    if let Some(ty) = attr_value(attrs, "type") {
+    if let Some(ty) = attr_value_raw(attrs, "type") {
         if ty.trim().eq_ignore_ascii_case("password") {
             return true;
         }
     }
-    if let Some(ac) = attr_value(attrs, "autocomplete") {
-        let lower = ac.to_ascii_lowercase();
-        if lower.contains("password") || lower.contains("one-time-code") {
-            return true;
+    if let Some(ac) = attr_value_raw(attrs, "autocomplete") {
+        if ac.len() >= 8 {
+            let lower = ac.to_ascii_lowercase();
+            if lower.contains("password") || lower.contains("one-time-code") {
+                return true;
+            }
         }
     }
     false
 }
 
-fn implicit_role(tag: &str, attrs: &[(String, String)]) -> &'static str {
-    match tag {
-        "button" => "button",
-        "a" if has_attr(attrs, "href") => "link",
-        "select" => "combobox",
-        "textarea" => "textbox",
-        "summary" => "button",
-        "input" => match attr_value(attrs, "type")
-            .unwrap_or_else(|| "text".to_string())
-            .to_ascii_lowercase()
-            .as_str()
+#[inline]
+fn implicit_role_raw(tag: &str, attrs: &[Attribute]) -> &'static str {
+    if tag.eq_ignore_ascii_case("button") || tag.eq_ignore_ascii_case("summary") {
+        return "button";
+    }
+    if tag.eq_ignore_ascii_case("a") && has_attr_raw(attrs, "href") {
+        return "link";
+    }
+    if tag.eq_ignore_ascii_case("select") {
+        return "combobox";
+    }
+    if tag.eq_ignore_ascii_case("textarea") {
+        return "textbox";
+    }
+    if tag.eq_ignore_ascii_case("input") {
+        let ty = attr_value_raw(attrs, "type").unwrap_or("text").trim();
+        if ty.eq_ignore_ascii_case("button")
+            || ty.eq_ignore_ascii_case("submit")
+            || ty.eq_ignore_ascii_case("reset")
+            || ty.eq_ignore_ascii_case("image")
         {
-            "button" | "submit" | "reset" | "image" => "button",
-            "checkbox" => "checkbox",
-            "radio" => "radio",
-            "search" => "searchbox",
-            "number" => "spinbutton",
-            "range" => "slider",
-            "hidden" => "none",
-            _ => "textbox",
-        },
-        _ => "generic",
+            return "button";
+        }
+        if ty.eq_ignore_ascii_case("checkbox") {
+            return "checkbox";
+        }
+        if ty.eq_ignore_ascii_case("radio") {
+            return "radio";
+        }
+        if ty.eq_ignore_ascii_case("search") {
+            return "searchbox";
+        }
+        if ty.eq_ignore_ascii_case("number") {
+            return "spinbutton";
+        }
+        if ty.eq_ignore_ascii_case("range") {
+            return "slider";
+        }
+        if ty.eq_ignore_ascii_case("hidden") {
+            return "none";
+        }
+        return "textbox";
     }
+    "generic"
 }
 
-fn is_interactive_element(tag: &str, attrs: &[(String, String)]) -> bool {
-    if matches!(tag, "button" | "select" | "textarea" | "summary") {
+#[inline]
+fn is_interactive_role(role: &str) -> bool {
+    let r = role.trim();
+    r.eq_ignore_ascii_case("button")
+        || r.eq_ignore_ascii_case("link")
+        || r.eq_ignore_ascii_case("textbox")
+        || r.eq_ignore_ascii_case("checkbox")
+        || r.eq_ignore_ascii_case("radio")
+        || r.eq_ignore_ascii_case("combobox")
+        || r.eq_ignore_ascii_case("listbox")
+        || r.eq_ignore_ascii_case("option")
+        || r.eq_ignore_ascii_case("menuitem")
+        || r.eq_ignore_ascii_case("tab")
+        || r.eq_ignore_ascii_case("switch")
+        || r.eq_ignore_ascii_case("searchbox")
+        || r.eq_ignore_ascii_case("spinbutton")
+}
+
+/// Zero-allocation fast interactive-element predicate operating directly on
+/// `html5ever` `LocalName` and `&[Attribute]`.
+#[inline]
+fn is_interactive_element_raw(tag: &str, attrs: &[Attribute]) -> bool {
+    if tag.eq_ignore_ascii_case("button")
+        || tag.eq_ignore_ascii_case("select")
+        || tag.eq_ignore_ascii_case("textarea")
+        || tag.eq_ignore_ascii_case("summary")
+    {
         return true;
     }
-    if tag == "a" && has_attr(attrs, "href") {
+    if tag.eq_ignore_ascii_case("a") && has_attr_raw(attrs, "href") {
         return true;
     }
-    if tag == "input" {
-        let ty = attr_value(attrs, "type").unwrap_or_default();
-        return !ty.trim().eq_ignore_ascii_case("hidden");
+    if tag.eq_ignore_ascii_case("input") {
+        return !attr_value_raw(attrs, "type")
+            .is_some_and(|ty| ty.trim().eq_ignore_ascii_case("hidden"));
     }
-    if let Some(role) = attr_value(attrs, "role") {
-        let r = role.trim().to_ascii_lowercase();
-        if matches!(
-            r.as_str(),
-            "button"
-                | "link"
-                | "textbox"
-                | "checkbox"
-                | "radio"
-                | "combobox"
-                | "listbox"
-                | "option"
-                | "menuitem"
-                | "tab"
-                | "switch"
-                | "searchbox"
-                | "spinbutton"
-        ) {
+    // Single pass over attributes for non-native interactive controls (avoids 3 linear scans).
+    for attr in attrs {
+        let local = attr.name.local.as_ref();
+        if local.eq_ignore_ascii_case("role") && is_interactive_role(attr.value.as_ref()) {
             return true;
         }
-    }
-    if let Some(ce) = attr_value(attrs, "contenteditable") {
-        let lower = ce.trim().to_ascii_lowercase();
-        if lower.is_empty() || lower == "true" || lower == "plaintext-only" {
-            return true;
+        if local.eq_ignore_ascii_case("contenteditable") {
+            let v = attr.value.trim();
+            if v.is_empty()
+                || v.eq_ignore_ascii_case("true")
+                || v.eq_ignore_ascii_case("plaintext-only")
+            {
+                return true;
+            }
         }
-    }
-    if let Some(tabindex) = attr_value(attrs, "tabindex") {
-        if tabindex.trim().parse::<i32>().is_ok_and(|n| n >= 0) {
+        if local.eq_ignore_ascii_case("tabindex")
+            && attr.value.trim().parse::<i32>().is_ok_and(|n| n >= 0)
+        {
             return true;
         }
     }
     false
+}
+
+#[inline]
+fn push_children_rev(dom: &DomTree, mut child: Option<NodeId>, stack: &mut Vec<NodeId>) {
+    while let Some(c) = child {
+        stack.push(c);
+        child = dom.with_node(c, |n| n.prev_sibling).flatten();
+    }
 }
 
 fn collect_subtree_text(dom: &DomTree, id: NodeId, max_chars: usize) -> String {
+    if max_chars == 0 {
+        return String::new();
+    }
     let mut out = String::new();
-    let mut stack = vec![id];
+    let mut char_count = 0usize;
+    let mut stack = Vec::with_capacity(8);
+    stack.push(id);
     while let Some(cur) = stack.pop() {
-        if out.len() >= max_chars {
+        if char_count >= max_chars {
             break;
         }
-        let Some(node) = dom.get_node(cur) else {
+        let Some(node) = dom.borrow_node(cur) else {
             continue;
         };
-        match &node.data {
+        let last_child = match &node.data {
             NodeData::Text { contents } => {
                 let trimmed = contents.trim();
                 if !trimmed.is_empty() {
                     if !out.is_empty() {
+                        if char_count + 1 >= max_chars {
+                            break;
+                        }
                         out.push(' ');
+                        char_count += 1;
                     }
-                    out.push_str(trimmed);
+                    let remaining = max_chars - char_count;
+                    if trimmed.len() <= remaining {
+                        // Fast ASCII/short path: byte length is an upper bound on char count.
+                        out.push_str(trimmed);
+                        char_count += trimmed.chars().count();
+                    } else {
+                        for ch in trimmed.chars().take(remaining) {
+                            out.push(ch);
+                            char_count += 1;
+                        }
+                    }
                 }
+                None
             }
             NodeData::Element { name, .. } => {
                 let t = name.local.as_ref();
-                if matches!(t, "script" | "style" | "noscript" | "template") {
-                    continue;
-                }
-                for &child in dom.children(cur).iter().rev() {
-                    stack.push(child);
-                }
-            }
-            _ => {
-                for &child in dom.children(cur).iter().rev() {
-                    stack.push(child);
-                }
-            }
-        }
-    }
-    let trimmed = out.trim();
-    if trimmed.chars().count() <= max_chars {
-        trimmed.to_string()
-    } else {
-        trimmed.chars().take(max_chars).collect()
-    }
-}
-
-fn build_label_map(dom: &DomTree) -> HashMap<String, String> {
-    let mut labels = HashMap::new();
-    let mut stack = vec![dom.document()];
-    while let Some(id) = stack.pop() {
-        let Some(node) = dom.get_node(id) else {
-            continue;
-        };
-        if let NodeData::Element { name, attrs, .. } = &node.data {
-            if name.local.as_ref().eq_ignore_ascii_case("label") {
-                if let Some(for_id) = attrs
-                    .iter()
-                    .find(|a| a.name.local.as_ref().eq_ignore_ascii_case("for"))
-                    .map(|a| a.value.to_string())
+                if t.eq_ignore_ascii_case("script")
+                    || t.eq_ignore_ascii_case("style")
+                    || t.eq_ignore_ascii_case("noscript")
+                    || t.eq_ignore_ascii_case("template")
                 {
-                    let text = collect_subtree_text(dom, id, 128);
-                    if !for_id.is_empty() && !text.is_empty() {
-                        labels.entry(for_id).or_insert(text);
-                    }
+                    None
+                } else {
+                    node.last_child
                 }
             }
-        }
-        for &child in dom.children(id).iter().rev() {
-            stack.push(child);
-        }
+            _ => node.last_child,
+        };
+        drop(node);
+        push_children_rev(dom, last_child, &mut stack);
     }
-    labels
+    out
 }
 
 impl Page {
@@ -304,56 +353,115 @@ impl Page {
     }
 
     /// Collects up to `max_refs` interactive DOM elements natively from the
-    /// Rust [`DomTree`] with optional pure-layout bounding boxes (zero CDP).
-    pub fn collect_dom_refs(&mut self, max_refs: usize) -> Vec<DomRefInfo> {
+    /// Rust [`DomTree`] with cached pure-layout bounding boxes (zero CDP).
+    ///
+    /// Performs a single pre-order DFS pass with zero heap allocations on
+    /// non-interactive elements, and reuses the cached [`obscura_render::DomLayout`]
+    /// whenever the DOM mutation generation, stylesheet generation, and viewport
+    /// are unchanged.
+    pub fn collect_dom_refs(&self, max_refs: usize) -> Vec<DomRefInfo> {
         if max_refs == 0 {
             return Vec::new();
         }
         let viewport = self.layout_viewport();
-        let Some(refs) = self.with_dom(|dom| {
-            #[cfg(feature = "layout")]
-            let laid = obscura_render::layout_dom(dom, viewport);
+        #[cfg(feature = "layout")]
+        let timeline_origin = self.document_timeline_origin;
 
-            let label_map = build_label_map(dom);
-            let mut results = Vec::new();
-            let mut stack = vec![dom.document()];
+        let run = |dom: &DomTree| -> Vec<DomRefInfo> {
+            #[cfg(feature = "layout")]
+            let mut cached_guard = self.cached_agent_layout.borrow_mut();
+            #[cfg(feature = "layout")]
+            let layout_ref: &obscura_render::DomLayout = {
+                let dom_ptr = dom as *const DomTree as usize;
+                let key = (
+                    timeline_origin,
+                    dom_ptr,
+                    dom.len(),
+                    dom.mutation_generation(),
+                    dom.external_stylesheet_generation(),
+                    viewport.0.to_bits(),
+                    viewport.1.to_bits(),
+                );
+                let needs_rebuild = match cached_guard.as_ref() {
+                    Some(entry) => entry.key != key,
+                    None => true,
+                };
+                if needs_rebuild {
+                    let layout = obscura_render::layout_dom(dom, viewport);
+                    *cached_guard = Some(CachedAgentLayout { key, layout });
+                }
+                &cached_guard.as_ref().expect("just populated").layout
+            };
+            #[cfg(not(feature = "layout"))]
+            let _ = viewport;
+
+            let mut label_map: HashMap<String, String> = HashMap::new();
+            let mut pending_labels: Vec<(usize, String)> = Vec::new();
+            let mut results: Vec<DomRefInfo> = Vec::with_capacity(max_refs.min(64));
+            let mut stack: Vec<NodeId> = Vec::with_capacity(64);
+            stack.push(dom.document());
 
             while let Some(id) = stack.pop() {
-                if results.len() >= max_refs {
+                if results.len() >= max_refs && pending_labels.is_empty() {
                     break;
                 }
-                let Some(node) = dom.get_node(id) else {
+                let Some(node) = dom.borrow_node(id) else {
                     continue;
                 };
+                let last_child = node.last_child;
                 if let NodeData::Element { name, attrs, .. } = &node.data {
-                    let tag = name.local.as_ref().to_ascii_lowercase();
-                    if matches!(tag.as_str(), "script" | "style" | "noscript" | "template") {
+                    let tag_raw = name.local.as_ref();
+                    if tag_raw.eq_ignore_ascii_case("script")
+                        || tag_raw.eq_ignore_ascii_case("style")
+                        || tag_raw.eq_ignore_ascii_case("noscript")
+                        || tag_raw.eq_ignore_ascii_case("template")
+                    {
                         continue;
                     }
-                    let attr_pairs: Vec<(String, String)> = attrs
-                        .iter()
-                        .map(|a| (a.name.local.as_ref().to_string(), a.value.to_string()))
-                        .collect();
-
-                    if is_interactive_element(&tag, &attr_pairs) {
-                        let role = attr_value(&attr_pairs, "role")
-                            .map(|r| r.trim().to_ascii_lowercase())
+                    if tag_raw.eq_ignore_ascii_case("label") {
+                        if let Some(for_id) = attr_value_raw(attrs, "for") {
+                            if !for_id.is_empty() && !label_map.contains_key(for_id) {
+                                let text = collect_subtree_text(dom, id, 128);
+                                if !text.is_empty() {
+                                    label_map.insert(for_id.to_string(), text);
+                                }
+                            }
+                        }
+                    }
+                    if results.len() < max_refs && is_interactive_element_raw(tag_raw, attrs) {
+                        let tag = if tag_raw.bytes().any(|b| b.is_ascii_uppercase()) {
+                            tag_raw.to_ascii_lowercase()
+                        } else {
+                            tag_raw.to_string()
+                        };
+                        let role = attr_value_raw(attrs, "role")
+                            .map(str::trim)
                             .filter(|r| !r.is_empty())
-                            .unwrap_or_else(|| implicit_role(&tag, &attr_pairs).to_string());
-                        let aria_label = attr_value(&attr_pairs, "aria-label")
-                            .map(|s| s.trim().to_string())
-                            .filter(|s| !s.is_empty());
-                        let placeholder = attr_value(&attr_pairs, "placeholder")
-                            .map(|s| s.trim().to_string())
-                            .filter(|s| !s.is_empty());
-                        let title_attr = attr_value(&attr_pairs, "title")
-                            .map(|s| s.trim().to_string())
-                            .filter(|s| !s.is_empty());
-                        let element_id = attr_value(&attr_pairs, "id");
-                        let label_text = element_id
-                            .as_deref()
-                            .and_then(|eid| label_map.get(eid).cloned());
-                        let text = collect_subtree_text(dom, id, 128);
+                            .map(|r| r.to_ascii_lowercase())
+                            .unwrap_or_else(|| implicit_role_raw(tag_raw, attrs).to_string());
+                        let aria_label = attr_value_raw(attrs, "aria-label")
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_string);
+                        let placeholder = attr_value_raw(attrs, "placeholder")
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_string);
+                        let title_attr = attr_value_raw(attrs, "title")
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_string);
+                        let element_id = attr_value_raw(attrs, "id");
+                        let label_text = element_id.and_then(|eid| label_map.get(eid).cloned());
+
+                        let needs_forward_label =
+                            aria_label.is_none() && label_text.is_none() && element_id.is_some();
+
+                        let text = if aria_label.is_none() && label_text.is_none() {
+                            collect_subtree_text(dom, id, 128)
+                        } else {
+                            String::new()
+                        };
                         let accessible_name = aria_label
                             .clone()
                             .or(label_text)
@@ -362,11 +470,11 @@ impl Page {
                             .or(title_attr)
                             .unwrap_or_default();
 
-                        let is_password = is_password_control(&tag, &attr_pairs);
+                        let is_password = is_password_control_raw(tag_raw, attrs);
                         let input_type = if tag == "input" {
                             Some(
-                                attr_value(&attr_pairs, "type")
-                                    .unwrap_or_else(|| "text".to_string())
+                                attr_value_raw(attrs, "type")
+                                    .unwrap_or("text")
                                     .to_ascii_lowercase(),
                             )
                         } else {
@@ -375,31 +483,36 @@ impl Page {
                         let value = if is_password {
                             None
                         } else {
-                            attr_value(&attr_pairs, "value")
+                            attr_value_raw(attrs, "value").map(str::to_string)
                         };
-                        let test_id = attr_value(&attr_pairs, "data-testid")
-                            .or_else(|| attr_value(&attr_pairs, "data-test-id"));
+                        let test_id = attr_value_raw(attrs, "data-testid")
+                            .or_else(|| attr_value_raw(attrs, "data-test-id"))
+                            .map(str::to_string);
                         let href = if tag == "a" {
-                            attr_value(&attr_pairs, "href")
+                            attr_value_raw(attrs, "href").map(str::to_string)
                         } else {
                             None
                         };
-                        let disabled = has_attr(&attr_pairs, "disabled")
-                            || attr_value(&attr_pairs, "aria-disabled")
+                        let disabled = has_attr_raw(attrs, "disabled")
+                            || attr_value_raw(attrs, "aria-disabled")
                                 .is_some_and(|v| v.eq_ignore_ascii_case("true"));
 
                         #[cfg(feature = "layout")]
-                        let bbox = laid.viewport_rect(id).map(|r| DomBoundingBox {
+                        let bbox = layout_ref.viewport_rect(id).map(|r| DomBoundingBox {
                             x: f64::from(r.x),
                             y: f64::from(r.y),
                             width: f64::from(r.width),
                             height: f64::from(r.height),
                         });
                         #[cfg(not(feature = "layout"))]
-                        let bbox = {
-                            let _ = viewport;
-                            None
-                        };
+                        let bbox = None;
+
+                        let idx = results.len();
+                        if needs_forward_label {
+                            if let Some(eid) = element_id {
+                                pending_labels.push((idx, eid.to_string()));
+                            }
+                        }
 
                         results.push(DomRefInfo {
                             node_id: id.index() as u64,
@@ -419,15 +532,27 @@ impl Page {
                         });
                     }
                 }
-                for &child in dom.children(id).iter().rev() {
-                    stack.push(child);
+                drop(node);
+                push_children_rev(dom, last_child, &mut stack);
+            }
+
+            // Resolve any <label for="id"> that appeared after its target control in DOM order.
+            for (idx, eid) in pending_labels {
+                if let Some(label_text) = label_map.get(&eid) {
+                    results[idx].accessible_name = label_text.clone();
                 }
             }
+
             results
-        }) else {
-            return Vec::new();
         };
-        refs
+
+        if let Some(js) = &self.js {
+            js.with_dom(run).unwrap_or_default()
+        } else if let Some(dom) = &self.dom {
+            run(dom)
+        } else {
+            Vec::new()
+        }
     }
 
     /// Dispatches a trusted `PointerEvent` + `MouseEvent` (and click activation
@@ -706,35 +831,82 @@ impl Page {
     /// Event-driven readiness barrier: waits until `in_flight_requests() == 0`
     /// and DOM/JS `activity_generation` stays unchanged for `quiet_window_ms`,
     /// bounded by `deadline_ms`. Returns `true` if quiescence was reached.
+    ///
+    /// Races event-loop activity wakes directly against the exact remaining quiet
+    /// window rather than sleeping fixed polling intervals.
     pub async fn wait_for_quiescence(&mut self, quiet_window_ms: u64, deadline_ms: u64) -> bool {
         let start = Instant::now();
         let deadline = Duration::from_millis(deadline_ms.max(1));
         let quiet_window = Duration::from_millis(quiet_window_ms);
 
+        // Drain any immediately-pending microtasks / fast local fetches first so
+        // the quiet timer begins immediately once initial hydration finishes.
+        if let Some(js) = &mut self.js {
+            let drain_ms = deadline_ms.clamp(1, 50);
+            js.pump_event_loop_bounded(drain_ms).await;
+        }
+
         let mut last_activity = self.js.as_ref().map_or(0, |js| js.activity_generation());
-        let mut quiet_since: Option<Instant> = None;
+        let mut quiet_since: Option<Instant> = (self.in_flight_requests() == 0).then(Instant::now);
 
         loop {
-            if let Some(js) = &mut self.js {
-                js.pump_event_loop_bounded(15).await;
+            let elapsed = start.elapsed();
+            if elapsed >= deadline {
+                return false;
             }
+            let remaining_deadline = deadline.saturating_sub(elapsed);
+
             let in_flight = self.in_flight_requests();
             let cur_activity = self.js.as_ref().map_or(0, |js| js.activity_generation());
 
             if in_flight == 0 && cur_activity == last_activity {
                 let since = *quiet_since.get_or_insert_with(Instant::now);
-                if since.elapsed() >= quiet_window {
+                let quiet_elapsed = since.elapsed();
+                if quiet_elapsed >= quiet_window {
                     return true;
+                }
+                let wait_dur = quiet_window
+                    .saturating_sub(quiet_elapsed)
+                    .min(remaining_deadline);
+                if let Some(js) = &mut self.js {
+                    tokio::select! {
+                        _ = js.wait_for_event_loop_activity() => {
+                            // Activity woke the loop; drain synchronously bounded microtasks.
+                            let rem_ms = deadline.saturating_sub(start.elapsed()).as_millis().clamp(1, 25) as u64;
+                            js.pump_event_loop_bounded(rem_ms).await;
+                            let next_act = js.activity_generation();
+                            if next_act != last_activity || self.in_flight_requests() > 0 {
+                                last_activity = next_act;
+                                quiet_since = None;
+                            }
+                        }
+                        _ = tokio::time::sleep(wait_dur) => {
+                            if self.in_flight_requests() == 0
+                                && self.js.as_ref().map_or(0, |j| j.activity_generation()) == last_activity
+                            {
+                                return true;
+                            }
+                            last_activity = self.js.as_ref().map_or(0, |j| j.activity_generation());
+                            quiet_since = None;
+                        }
+                    }
+                } else {
+                    tokio::time::sleep(wait_dur).await;
+                    if self.in_flight_requests() == 0 {
+                        return true;
+                    }
+                    quiet_since = None;
                 }
             } else {
                 last_activity = cur_activity;
                 quiet_since = None;
+                if let Some(js) = &mut self.js {
+                    let step_ms = remaining_deadline.as_millis().clamp(1, 20) as u64;
+                    js.pump_event_loop_bounded(step_ms).await;
+                } else {
+                    tokio::time::sleep(Duration::from_millis(2).min(remaining_deadline)).await;
+                }
             }
-
-            if start.elapsed() >= deadline {
-                return false;
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
         }
     }
 
@@ -818,15 +990,20 @@ mod tests {
             <input id="email" type="email" value="a@b.com" placeholder="you@example.com" />
             <input id="pw" type="password" value="SuperSecret123!" aria-label="Password" />
             <button data-testid="submit-btn" style="display:block;width:120px;height:40px">Sign In</button>
+            <input id="after-lbl" type="text" />
+            <label for="after-lbl">Trailing Label</label>
         </body></html>"#;
         page.dom = Some(obscura_dom::parse_html(html));
 
         let refs = page.collect_dom_refs(32);
-        assert_eq!(refs.len(), 3);
+        assert_eq!(refs.len(), 4);
 
         let email = refs.iter().find(|r| r.accessible_name == "Work Email").unwrap();
         assert!(!email.is_password);
         assert_eq!(email.value.as_deref(), Some("a@b.com"));
+
+        let trailing = refs.iter().find(|r| r.accessible_name == "Trailing Label").unwrap();
+        assert_eq!(trailing.tag, "input");
 
         let pw = refs.iter().find(|r| r.is_password).unwrap();
         assert_eq!(pw.value, None, "password value must never be exposed in DomRefInfo");
@@ -841,5 +1018,68 @@ mod tests {
             assert!((bbox.width - 120.0).abs() < 1.0, "bbox={bbox:?}");
             assert!((bbox.height - 40.0).abs() < 1.0, "bbox={bbox:?}");
         }
+    }
+
+    #[cfg(feature = "layout")]
+    #[test]
+    fn collect_dom_refs_caches_layout_and_invalidates_on_dom_mutation() {
+        let ctx = Arc::new(BrowserContext::new("dom-refs-cache-test".to_string()));
+        let mut page = Page::new("p-cache".to_string(), ctx);
+        let html = r#"<html><body style="margin:0">
+            <button id="b" style="display:block;width:100px;height:30px">Go</button>
+        </body></html>"#;
+        page.dom = Some(obscura_dom::parse_html(html));
+
+        let first = page.collect_dom_refs(16);
+        assert_eq!(first.len(), 1);
+        let first_bbox = first[0].bbox.expect("initial layout bbox");
+        assert!((first_bbox.width - 100.0).abs() < 1.0);
+        let key_after_first = page
+            .cached_agent_layout
+            .borrow()
+            .as_ref()
+            .expect("layout should be cached")
+            .key;
+
+        // Second call on unchanged DOM hits the exact same cache key.
+        let second = page.collect_dom_refs(16);
+        assert_eq!(second, first);
+        assert_eq!(
+            page.cached_agent_layout.borrow().as_ref().unwrap().key,
+            key_after_first
+        );
+
+        // Mutating the DOM bumps mutation_generation and rebuilds cached layout.
+        {
+            let dom = page.dom.as_mut().unwrap();
+            let btn_id = dom.query_selector("#b").unwrap().unwrap();
+            dom.with_node_mut(btn_id, |node| {
+                node.set_attribute("style", "display:block;width:240px;height:55px".to_string());
+            });
+        }
+        let third = page.collect_dom_refs(16);
+        let third_bbox = third[0].bbox.expect("updated layout bbox");
+        assert!((third_bbox.width - 240.0).abs() < 1.0, "bbox={third_bbox:?}");
+        assert!((third_bbox.height - 55.0).abs() < 1.0, "bbox={third_bbox:?}");
+        assert_ne!(
+            page.cached_agent_layout.borrow().as_ref().unwrap().key,
+            key_after_first
+        );
+    }
+
+    #[tokio::test]
+    async fn wait_for_quiescence_settles_promptly_on_idle_page() {
+        let ctx = Arc::new(BrowserContext::new("quiescence-test".to_string()));
+        let mut page = Page::new("p-quiet".to_string(), ctx);
+        page.dom = Some(obscura_dom::parse_html("<html><body><p>Ready</p></body></html>"));
+
+        let t0 = std::time::Instant::now();
+        let settled = page.wait_for_quiescence(15, 500).await;
+        let elapsed = t0.elapsed();
+        assert!(settled, "idle page must settle cleanly");
+        assert!(
+            elapsed < std::time::Duration::from_millis(200),
+            "expected prompt settle near 15ms quiet window, got {elapsed:?}"
+        );
     }
 }
