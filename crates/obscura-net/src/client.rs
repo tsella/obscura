@@ -1248,6 +1248,7 @@ pub struct ObscuraHttpClient {
     pub timeout: Duration,
     pub in_flight: Arc<std::sync::atomic::AtomicU32>,
     pub block_trackers: bool,
+    block_trackers_runtime: AtomicBool,
     resource_loader: Mutex<ResourceLoaderState>,
     /// When true, `validate_url` lets localhost / RFC1918 / link-local addresses
     /// through in addition to the `OBSCURA_ALLOW_PRIVATE_NETWORK` env var.
@@ -1547,6 +1548,7 @@ impl ObscuraHttpClient {
             in_flight: Arc::new(std::sync::atomic::AtomicU32::new(0)),
             timeout: Duration::from_secs(30),
             block_trackers: false,
+            block_trackers_runtime: AtomicBool::new(false),
             resource_loader: Mutex::new(ResourceLoaderState::default()),
             allow_private_network,
             allow_loopback_proxy: false,
@@ -1585,6 +1587,18 @@ impl ObscuraHttpClient {
         if let Some(driver) = source.transport_driver.get() {
             self.set_transport_driver(driver.clone());
         }
+    }
+
+    /// Enables or disables built-in tracker host blocking at runtime even
+    /// after the client is shared behind an `Arc`.
+    pub fn set_block_trackers(&self, enabled: bool) {
+        self.block_trackers_runtime.store(enabled, Ordering::Relaxed);
+    }
+
+    /// Returns `true` when tracker host blocking is enabled via either the
+    /// static field or [`Self::set_block_trackers`].
+    pub fn blocks_trackers(&self) -> bool {
+        self.block_trackers || self.block_trackers_runtime.load(Ordering::Relaxed)
     }
 
     async fn get_client(&self) -> Result<&Client, ObscuraNetError> {
@@ -1961,7 +1975,7 @@ impl ObscuraHttpClient {
 
         let mut method = initial_method;
         let mut body = initial_body;
-        if self.block_trackers {
+        if self.blocks_trackers() {
             if let Some(host) = url.host_str() {
                 if crate::blocklist::is_blocked(host) {
                     tracing::debug!("Blocked tracker: {}", url);

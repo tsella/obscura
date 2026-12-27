@@ -6815,10 +6815,23 @@ async fn fetch_url_inner(
     let allow_private_network = http_client
         .as_ref()
         .is_some_and(|client| client.allow_private_network);
+    let blocks_trackers = http_client
+        .as_ref()
+        .is_some_and(|client| client.blocks_trackers());
     // Same rule as the rewrite below: a URL the gate cannot parse is one it
     // cannot check, so it never reaches the transport.
     let gate_error = match url::Url::parse(&url) {
-        Ok(parsed_url) => validate_fetch_url(&parsed_url, allow_private_network).err(),
+        Ok(parsed_url) => {
+            if blocks_trackers
+                && parsed_url
+                    .host_str()
+                    .is_some_and(obscura_net::is_tracker_blocked)
+            {
+                Some("Blocked tracker host".to_string())
+            } else {
+                validate_fetch_url(&parsed_url, allow_private_network).err()
+            }
+        }
         Err(err) => Some(format!("Unparsable URL blocked: {}", err)),
     };
     if let Some(e) = gate_error {
@@ -7287,7 +7300,7 @@ async fn fetch_url_inner(
 
         if !current_body.is_empty() {
             req = req.body(current_body.clone());
-        } else if matches!(current_method.as_str(), "POST" | "PUT")
+        } else if matches!(current_method.as_str(), "POST" | "PUT" | "PATCH")
             && !current_headers.keys().any(|name| {
                 name.eq_ignore_ascii_case("content-length")
                     || name.eq_ignore_ascii_case("transfer-encoding")
