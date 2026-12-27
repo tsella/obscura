@@ -22308,7 +22308,90 @@ navigator.keyboard = {
 navigator.gpu = { requestAdapter() { return Promise.resolve(null); } };
 navigator.wakeLock = { request() { return Promise.reject(new DOMException('Not allowed', 'NotAllowedError')); } };
 
-globalThis.opener = null;
+globalThis.__obscura_popupProxies = new Map();
+let _obscuraOpenerOverride;
+let _obscuraOpenerProxy = null;
+
+function _makeWindowProxy(popupId) {
+  const existing = globalThis.__obscura_popupProxies.get(popupId);
+  if (existing) return existing;
+  const proxy = {
+    closed: false,
+    close() {
+      this.closed = true;
+    },
+    focus() {},
+    blur() {},
+    postMessage(data, targetOrigin) {
+      let originStr = '';
+      if (targetOrigin && typeof targetOrigin === 'object' && 'targetOrigin' in targetOrigin) {
+        originStr = String(targetOrigin.targetOrigin || '');
+      } else if (typeof targetOrigin === 'string') {
+        originStr = targetOrigin;
+      }
+      if (!originStr) {
+        throw new TypeError("Failed to execute 'postMessage' on 'Window': targetOrigin must be a non-empty string");
+      }
+      let json;
+      try {
+        json = JSON.stringify(data === undefined ? null : data);
+      } catch (_) {
+        json = 'null';
+      }
+      if (typeof json !== 'string') json = 'null';
+      __obscuraCore.ops.op_window_post_message(popupId >>> 0, json, originStr);
+    },
+  };
+  _markNative(proxy.close);
+  _markNative(proxy.focus);
+  _markNative(proxy.blur);
+  _markNative(proxy.postMessage);
+  globalThis.__obscura_popupProxies.set(popupId, proxy);
+  return proxy;
+}
+
+globalThis.__obscura_markPopupClosed = function(popupId) {
+  const proxy = globalThis.__obscura_popupProxies.get(popupId >>> 0);
+  if (proxy) proxy.closed = true;
+};
+
+globalThis.__obscura_deliverWindowMessage = function(origin, dataJson, fromPopupId) {
+  let parsed = null;
+  try {
+    parsed = JSON.parse(dataJson);
+  } catch (_) {
+    parsed = null;
+  }
+  const source = (fromPopupId >>> 0) === 0
+    ? globalThis.opener
+    : (globalThis.__obscura_popupProxies.get(fromPopupId >>> 0) || null);
+  try {
+    const evt = globalThis.__obscura_markTrusted(
+      new MessageEvent('message', { data: parsed, origin: String(origin || 'null'), source })
+    );
+    _eventTargetDispatch(globalThis, evt);
+    return true;
+  } catch (error) {
+    console.error('message listener failed:', error && error.message || error);
+    return false;
+  }
+};
+
+Object.defineProperty(globalThis, 'opener', {
+  configurable: true,
+  enumerable: true,
+  get() {
+    if (_obscuraOpenerOverride !== undefined) return _obscuraOpenerOverride;
+    if (__obscuraCore.ops.op_window_has_opener()) {
+      if (!_obscuraOpenerProxy) _obscuraOpenerProxy = _makeWindowProxy(0);
+      return _obscuraOpenerProxy;
+    }
+    return null;
+  },
+  set(val) {
+    _obscuraOpenerOverride = val;
+  },
+});
 
 const WORKER_GLOBALS = [
   'Object', 'Function', 'Array', 'Number', 'parseFloat', 'parseInt', 'Infinity', 'NaN', 'undefined',
@@ -22892,8 +22975,32 @@ globalThis.print = function() {}; _markNative(globalThis.print);
 globalThis.alert = function() {}; _markNative(globalThis.alert);
 globalThis.confirm = function() { return false; }; _markNative(globalThis.confirm);
 globalThis.prompt = function() { return null; }; _markNative(globalThis.prompt);
-globalThis.open = function() { return null; }; _markNative(globalThis.open);
-globalThis.close = function() {}; _markNative(globalThis.close);
+globalThis.open = function(url = '', target = '_blank', features = '') {
+  const featStr = String(features || '');
+  const tokens = featStr.split(/[\s,]+/).map((t) => t.split('=')[0].trim().toLowerCase()).filter(Boolean);
+  const noopener = tokens.includes('noopener');
+  const noreferrer = tokens.includes('noreferrer');
+  const rawUrl = (url === undefined || url === null) ? '' : String(url).trim();
+  let resolved = 'about:blank';
+  if (rawUrl && !rawUrl.toLowerCase().startsWith('about:blank')) {
+    const base = _documentBase() || (globalThis.location && globalThis.location.href) || 'about:blank';
+    resolved = _urlResolveOp(rawUrl, base) || rawUrl;
+  }
+  const popupId = __obscuraCore.ops.op_window_open(
+    resolved,
+    String(target || '_blank'),
+    featStr,
+    noopener,
+    noreferrer,
+  );
+  if (!popupId || noopener || noreferrer) return null;
+  return _makeWindowProxy(popupId);
+};
+_markNative(globalThis.open);
+globalThis.close = function() {
+  __obscuraCore.ops.op_window_close();
+};
+_markNative(globalThis.close);
 globalThis.stop = function() {}; _markNative(globalThis.stop);
 // `window.postMessage` targets this same window. It was a no-op, so a page
 // that posted to itself and waited for the `message` event waited forever.

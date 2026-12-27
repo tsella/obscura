@@ -25,4 +25,6 @@ pub use page::{url_matches_cdp_pattern, NavigationSeed, NetworkEvent, Page, Page
 pub use pdf::{RasterPdfError, RasterPdfOptions, RasterPdfPageRange};
 // Re-exported so the embeddable `obscura` crate (which depends on obscura-browser,
 // not obscura-js) can surface the interception channel types.
-pub use obscura_js::ops::{InterceptResolution, InterceptedRequest};
+pub use obscura_js::ops::{
+    InterceptResolution, InterceptedRequest, PendingPopupRequest, PendingWindowMessage,
+};

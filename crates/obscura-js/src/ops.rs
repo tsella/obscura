@@ -637,6 +637,11 @@ pub struct ObscuraState {
     pub stealth_client: Option<Arc<StealthHttpClient>>,
     pub pending_navigation: Option<PendingNavigation>,
     pub(crate) pending_navigation_reason: &'static str,
+    pub has_opener: bool,
+    pub next_popup_id: u32,
+    pub pending_popups: Vec<PendingPopupRequest>,
+    pub pending_window_messages: Vec<PendingWindowMessage>,
+    pub close_requested: bool,
     /// The tab's session history as the owning page sees it: entry URLs, the
     /// index of this document's first entry, and the current index. Empty
     /// for frames and for runtimes outside a page, where `history` only
@@ -1007,6 +1012,11 @@ impl ObscuraState {
             stealth_client: None,
             pending_navigation: None,
             pending_navigation_reason: "scriptInitiated",
+            has_opener: false,
+            next_popup_id: 1,
+            pending_popups: Vec::new(),
+            pending_window_messages: Vec::new(),
+            close_requested: false,
             session_history: SessionHistory::default(),
             pending_history_traversal: None,
             intercept_tx: None,
@@ -9919,6 +9929,117 @@ fn frame_message_queue_byte_limit() -> usize {
 // without bound in the one place the heap-limit guard cannot see. Over the cap
 // the newest message is dropped, keeping the earlier traffic that a widget
 // handshake actually depends on.
+/// Maximum pending `window.open` requests buffered per realm before dropping.
+pub const MAX_PENDING_POPUPS: usize = 8;
+/// Maximum pending cross-window `postMessage` calls buffered per realm.
+pub const MAX_PENDING_POPUP_MESSAGES: usize = 64;
+/// Maximum serialized JSON payload bytes per cross-window `postMessage`.
+pub const MAX_POPUP_MESSAGE_BYTES: usize = 256 * 1024;
+
+/// A `window.open(...)` request queued by page script for the host browser layer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingPopupRequest {
+    pub popup_id: u32,
+    pub url: String,
+    pub target: String,
+    pub features: String,
+    pub noopener: bool,
+    pub noreferrer: bool,
+}
+
+/// A cross-window `postMessage` queued by page script (`target_popup_id == 0` targets
+/// `window.opener`; `target_popup_id > 0` targets a child popup opened by this page).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingWindowMessage {
+    pub target_popup_id: u32,
+    pub data_json: String,
+    pub target_origin: String,
+}
+
+#[op2(fast)]
+fn op_window_open(
+    state: &OpState,
+    #[string] url: &str,
+    #[string] target: &str,
+    #[string] features: &str,
+    noopener: bool,
+    noreferrer: bool,
+) -> u32 {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let trimmed = url.trim();
+        let canonical_url = if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("about:blank") {
+            "about:blank".to_string()
+        } else {
+            let Ok(parsed) = url::Url::parse(trimmed) else {
+                return 0;
+            };
+            if !matches!(parsed.scheme(), "http" | "https") {
+                return 0;
+            }
+            parsed.to_string()
+        };
+        let gs = state.borrow::<SharedState>().clone();
+        let mut gs = gs.borrow_mut();
+        if gs.pending_popups.len() >= MAX_PENDING_POPUPS {
+            return 0;
+        }
+        let popup_id = gs.next_popup_id;
+        gs.next_popup_id = gs.next_popup_id.saturating_add(1).max(1);
+        gs.pending_popups.push(PendingPopupRequest {
+            popup_id,
+            url: canonical_url,
+            target: target.chars().take(128).collect(),
+            features: features.chars().take(512).collect(),
+            noopener: noopener || noreferrer,
+            noreferrer,
+        });
+        popup_id
+    }))
+    .unwrap_or(0)
+}
+
+#[op2(fast)]
+fn op_window_close(state: &OpState) {
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let gs = state.borrow::<SharedState>().clone();
+        gs.borrow_mut().close_requested = true;
+    }));
+}
+
+#[op2(fast)]
+fn op_window_has_opener(state: &OpState) -> bool {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        state.borrow::<SharedState>().borrow().has_opener
+    }))
+    .unwrap_or(false)
+}
+
+#[op2(fast)]
+fn op_window_post_message(
+    state: &OpState,
+    target_popup_id: u32,
+    #[string] data_json: &str,
+    #[string] target_origin: &str,
+) -> bool {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if target_origin.is_empty() || data_json.len() > MAX_POPUP_MESSAGE_BYTES {
+            return false;
+        }
+        let gs = state.borrow::<SharedState>().clone();
+        let mut gs = gs.borrow_mut();
+        if gs.pending_window_messages.len() >= MAX_PENDING_POPUP_MESSAGES {
+            return false;
+        }
+        gs.pending_window_messages.push(PendingWindowMessage {
+            target_popup_id,
+            data_json: data_json.to_string(),
+            target_origin: target_origin.to_string(),
+        });
+        true
+    }))
+    .unwrap_or(false)
+}
+
 #[op2(fast)]
 fn op_post_frame_message(
     scope: &mut v8::PinScope,
@@ -12155,6 +12276,10 @@ pub fn build_extension() -> Extension {
         op_register_document_realm(),
         op_post_frame_message(),
         op_post_frame_message_with_ports(),
+        op_window_open(),
+        op_window_close(),
+        op_window_has_opener(),
+        op_window_post_message(),
         op_take_frame_ports(),
         op_frame_port_transfer_pending(),
         op_sleep(),

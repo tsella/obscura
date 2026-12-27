@@ -378,6 +378,7 @@ pub struct Page {
     /// `Page.navigate` at commit time, as Chrome does, instead of after the
     /// full load.
     navigation_commit_notifier: Option<Box<dyn FnOnce() + Send>>,
+    pub(crate) opener_linked: bool,
     #[cfg(feature = "layout")]
     pub(crate) cached_agent_layout: std::cell::RefCell<Option<crate::agent_hooks::CachedAgentLayout>>,
     #[cfg(feature = "stealth")]
@@ -1533,6 +1534,7 @@ impl Page {
             suspended_console_messages: Vec::new(),
             callbacks: Arc::new(CallbackRegistry::new()),
             navigation_commit_notifier: None,
+            opener_linked: false,
             #[cfg(feature = "layout")]
             cached_agent_layout: std::cell::RefCell::new(None),
             #[cfg(feature = "stealth")]
@@ -2467,6 +2469,7 @@ impl Page {
         rt.set_content_type(&self.content_type);
         rt.set_title(&self.title);
         rt.set_referrer(&self.referrer);
+        rt.set_has_opener(self.opener_linked);
         let (session_history, session_index) = self.predicted_session_history(history_urls);
         rt.set_session_history(session_history, session_index, session_index);
 

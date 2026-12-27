@@ -1819,6 +1819,26 @@ impl ObscuraJsRuntime {
         self.state.borrow_mut().pending_navigation.take()
     }
 
+    pub fn set_has_opener(&self, has_opener: bool) {
+        self.state.borrow_mut().has_opener = has_opener;
+    }
+
+    pub fn take_pending_popups(&self) -> Vec<crate::ops::PendingPopupRequest> {
+        std::mem::take(&mut self.state.borrow_mut().pending_popups)
+    }
+
+    pub fn take_pending_window_messages(&self) -> Vec<crate::ops::PendingWindowMessage> {
+        std::mem::take(&mut self.state.borrow_mut().pending_window_messages)
+    }
+
+    pub fn is_close_requested(&self) -> bool {
+        self.state.borrow().close_requested
+    }
+
+    pub fn clear_close_requested(&self) {
+        self.state.borrow_mut().close_requested = false;
+    }
+
     /// Session history index that accompanies the pending navigation when
     /// page script traversed to another document with `history.go()`.
     pub fn take_pending_history_traversal(&self) -> Option<usize> {

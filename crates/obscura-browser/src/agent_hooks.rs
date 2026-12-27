@@ -1190,6 +1190,104 @@ impl Page {
         serde_json::to_string(&entries)
             .map_err(|e| format!("failed to serialize localStorage: {e}"))
     }
+
+    /// Marks whether this page was opened with a live `window.opener` link.
+    pub fn set_opener_linked(&mut self, linked: bool) {
+        self.opener_linked = linked;
+        if let Some(js) = &self.js {
+            js.set_has_opener(linked);
+        }
+    }
+
+    /// Drains any pending `window.open(...)` requests queued by page script.
+    pub fn take_pending_popups(&self) -> Vec<obscura_js::ops::PendingPopupRequest> {
+        self.js
+            .as_ref()
+            .map(|js| js.take_pending_popups())
+            .unwrap_or_default()
+    }
+
+    /// Drains any pending cross-window `postMessage` calls (`target_popup_id == 0`
+    /// targets `window.opener`; `target_popup_id > 0` targets a child popup).
+    pub fn take_pending_window_messages(&self) -> Vec<obscura_js::ops::PendingWindowMessage> {
+        self.js
+            .as_ref()
+            .map(|js| js.take_pending_window_messages())
+            .unwrap_or_default()
+    }
+
+    /// Returns `true` if page script invoked `window.close()`.
+    pub fn is_close_requested(&self) -> bool {
+        self.js
+            .as_ref()
+            .is_some_and(|js| js.is_close_requested())
+    }
+
+    /// Marks the child `WindowProxy` handle for `popup_id` as closed in this page's realm.
+    pub fn mark_popup_closed(&mut self, popup_id: u32) {
+        let script = format!(
+            "if (typeof globalThis.__obscura_markPopupClosed === 'function') globalThis.__obscura_markPopupClosed({popup_id});"
+        );
+        let _ = self.evaluate(&script);
+    }
+
+    /// Computes this page's live RFC 6454 canonical origin string (`"scheme://host[:port]"`
+    /// or `"null"` for opaque origins such as `about:blank`).
+    pub fn canonical_origin(&self) -> String {
+        url::Url::parse(&self.url_string())
+            .ok()
+            .filter(|u| matches!(u.scheme(), "http" | "https") && u.origin().is_tuple())
+            .map(|u| u.origin().ascii_serialization())
+            .unwrap_or_else(|| "null".to_string())
+    }
+
+    /// Delivers a cross-window `MessageEvent` to this page after strictly verifying
+    /// `target_origin` against this page's live RFC 6454 origin tuple.
+    ///
+    /// - When `target_origin == "*"`, delivery is permitted to any recipient origin.
+    /// - Otherwise, both `target_origin` and this page's live URL must parse to
+    ///   non-opaque `http`/`https` tuple origins and match identically.
+    pub fn deliver_post_message(
+        &mut self,
+        sender_origin: &str,
+        data_json: &str,
+        target_origin: &str,
+        from_popup_id: u32,
+    ) -> bool {
+        if !rfc6454_target_origin_matches(&self.url_string(), target_origin) {
+            return false;
+        }
+        let Ok(origin_js) = serde_json::to_string(sender_origin) else {
+            return false;
+        };
+        let Ok(data_js) = serde_json::to_string(data_json) else {
+            return false;
+        };
+        let script = format!(
+            "typeof globalThis.__obscura_deliverWindowMessage === 'function' && globalThis.__obscura_deliverWindowMessage({origin_js}, {data_js}, {from_popup_id})"
+        );
+        self.evaluate(&script).as_bool().unwrap_or(false)
+    }
+}
+
+/// Strict RFC 6454 `targetOrigin` check against a recipient page's live URL.
+pub(crate) fn rfc6454_target_origin_matches(recipient_url: &str, target_origin: &str) -> bool {
+    if target_origin == "*" {
+        return true;
+    }
+    let Ok(recip) = url::Url::parse(recipient_url) else {
+        return false;
+    };
+    if !matches!(recip.scheme(), "http" | "https") || !recip.origin().is_tuple() {
+        return false;
+    }
+    let Ok(target) = url::Url::parse(target_origin) else {
+        return false;
+    };
+    if !matches!(target.scheme(), "http" | "https") || !target.origin().is_tuple() {
+        return false;
+    }
+    recip.origin() == target.origin()
 }
 
 #[cfg(test)]
@@ -1322,5 +1420,33 @@ mod tests {
             elapsed < std::time::Duration::from_millis(200),
             "expected prompt settle near 15ms quiet window, got {elapsed:?}"
         );
+    }
+
+    #[test]
+    fn rfc6454_target_origin_enforces_exact_tuple_equality_and_rejects_opaque() {
+        assert!(super::rfc6454_target_origin_matches("https://app.example/login", "*"));
+        assert!(super::rfc6454_target_origin_matches("about:blank", "*"));
+        assert!(super::rfc6454_target_origin_matches(
+            "https://app.example/login?next=1",
+            "https://app.example"
+        ));
+        assert!(super::rfc6454_target_origin_matches(
+            "https://app.example:443/login",
+            "https://app.example"
+        ));
+        assert!(!super::rfc6454_target_origin_matches(
+            "https://app.example/login",
+            "https://app.example.evil.example"
+        ));
+        assert!(!super::rfc6454_target_origin_matches(
+            "https://app.example/login",
+            "http://app.example"
+        ));
+        assert!(!super::rfc6454_target_origin_matches(
+            "https://app.example/login",
+            "https://app.example:8443"
+        ));
+        assert!(!super::rfc6454_target_origin_matches("about:blank", "null"));
+        assert!(!super::rfc6454_target_origin_matches("about:blank", "https://app.example"));
     }
 }
