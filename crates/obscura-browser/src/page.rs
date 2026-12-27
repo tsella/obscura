@@ -4867,11 +4867,8 @@ impl Page {
         };
         self.content_type = document_content_type;
 
-        self.title = dom
-            .query_selector("title")
-            .ok()
-            .flatten()
-            .map(|title_id| dom.text_content(title_id))
+        self.title = find_first_element_by_tag_ascii_case(&dom, "title")
+            .map(|title_id| normalize_html_title(&dom.text_content(title_id)))
             .unwrap_or_default();
 
         self.url = Some(if response.redirected_from.is_empty() { url.clone() } else { response.url.clone() });
@@ -5070,11 +5067,12 @@ impl Page {
             return Ok(());
         }
 
-        if let Some(js) = &mut self.js {
-            if let Ok(new_title) = js.evaluate("document.title") {
-                if let Some(t) = new_title.as_str() {
-                    self.title = t.to_string();
-                }
+        if let Some(title) = self.with_dom(|dom| {
+            find_first_element_by_tag_ascii_case(dom, "title")
+                .map(|title_id| normalize_html_title(&dom.text_content(title_id)))
+        }) {
+            if let Some(t) = title {
+                self.title = t;
             }
         }
 
@@ -5351,7 +5349,9 @@ impl Page {
                         let local = node.as_element().map(|element| element.local.as_ref());
                         (
                             local == Some("style"),
-                            node.get_attribute("style").map(ToString::to_string),
+                            node.get_attribute("style")
+                                .filter(|s| contains_ascii_icase(s, b"url("))
+                                .map(ToString::to_string),
                             (local == Some("use"))
                                 .then(|| node.get_attribute("href").or_else(|| node.get_attribute("xlink:href")))
                                 .flatten()
@@ -5361,13 +5361,24 @@ impl Page {
                         continue;
                     };
                     if is_style {
-                        scan(&dom.text_content(id), true);
+                        let css_text = dom.text_content(id);
+                        if contains_ascii_icase(&css_text, b"url(")
+                            || contains_ascii_icase(&css_text, b"@import")
+                        {
+                            scan(&css_text, true);
+                        }
                     }
                     if let Some(inline_style) = inline_style { scan(&inline_style, false); }
                     if let Some(use_href) = use_href { scan(&use_href, false); }
                 }
                 for sheet in dom.external_stylesheets().values() {
-                    for css in &sheet.sources { scan(css, true); }
+                    for css in &sheet.sources {
+                        if contains_ascii_icase(css, b"url(")
+                            || contains_ascii_icase(css, b"@import")
+                        {
+                            scan(css, true);
+                        }
+                    }
                 }
                 urls
             })
@@ -14906,6 +14917,56 @@ impl From<ObscuraNetError> for PageError {
     fn from(e: ObscuraNetError) -> Self {
         PageError::NetworkError(e.to_string())
     }
+}
+
+/// Zero-selector-parse direct DOM scan locating the first element whose local
+/// tag matches `tag_lower` ASCII case-insensitively.
+fn find_first_element_by_tag_ascii_case(dom: &DomTree, tag_lower: &str) -> Option<obscura_dom::NodeId> {
+    for id in dom.descendants(dom.document()) {
+        if dom
+            .with_node(id, |node| {
+                node.as_element()
+                    .is_some_and(|el| el.local.as_ref().eq_ignore_ascii_case(tag_lower))
+            })
+            .unwrap_or(false)
+        {
+            return Some(id);
+        }
+    }
+    None
+}
+
+/// HTML spec `document.title` whitespace normalization (strips and collapses
+/// ASCII whitespace sequences to single spaces).
+fn normalize_html_title(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut prev_ws = true;
+    for ch in raw.chars() {
+        if matches!(ch, ' ' | '\t' | '\n' | '\r' | '\x0C') {
+            if !prev_ws {
+                out.push(' ');
+                prev_ws = true;
+            }
+        } else {
+            out.push(ch);
+            prev_ws = false;
+        }
+    }
+    if out.ends_with(' ') {
+        out.pop();
+    }
+    out
+}
+
+#[cfg(feature = "render")]
+#[inline]
+fn contains_ascii_icase(haystack: &str, needle_lower: &[u8]) -> bool {
+    let h = haystack.as_bytes();
+    let n = needle_lower.len();
+    if n == 0 || h.len() < n {
+        return false;
+    }
+    h.windows(n).any(|w| w.eq_ignore_ascii_case(needle_lower))
 }
 
 /// Lowercased MIME type of a Content-Type header, without parameters.

@@ -573,7 +573,7 @@ fn extract_text_inner(inner: &DomTreeInner, root: NodeId, policy: ExtractionPoli
             NodeData::Document => {
                 push_children_reverse_inner(inner, id, &mut stack, Work::Visit);
             }
-            NodeData::Doctype { .. }
+            NodeData::Doctype(_)
             | NodeData::Comment { .. }
             | NodeData::ProcessingInstruction { .. } => {}
         }
@@ -873,7 +873,7 @@ fn extract_markdown_inner(inner: &DomTreeInner, root: NodeId, policy: Extraction
             exit: MdExit::None,
             tr_cell_start: None,
         },
-        NodeData::Doctype { .. }
+        NodeData::Doctype(_)
         | NodeData::Comment { .. }
         | NodeData::ProcessingInstruction { .. } => return String::new(),
     };
@@ -1024,7 +1024,7 @@ fn extract_markdown_inner(inner: &DomTreeInner, root: NodeId, policy: Extraction
                         tr_cell_start: None,
                     });
                 }
-                NodeData::Doctype { .. }
+                NodeData::Doctype(_)
                 | NodeData::Comment { .. }
                 | NodeData::ProcessingInstruction { .. } => {}
             }

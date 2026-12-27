@@ -63,66 +63,66 @@ impl DomTree {
 /// valid custom-element names; keeping the check at the parser boundary makes
 /// an invalid declarative template fall back to an ordinary inert template.
 fn is_valid_shadow_host(tree: &DomTree, id: NodeId) -> bool {
-    let Some(node) = tree.get_node(id) else {
-        return false;
-    };
-    let Some(name) = node.as_element() else {
-        return false;
-    };
-    if name.ns != ns!(html) {
-        return false;
-    }
-    let local = name.local.as_ref();
-    if matches!(
-        local,
-        "article"
-            | "aside"
-            | "blockquote"
-            | "body"
-            | "div"
-            | "footer"
-            | "h1"
-            | "h2"
-            | "h3"
-            | "h4"
-            | "h5"
-            | "h6"
-            | "header"
-            | "main"
-            | "nav"
-            | "p"
-            | "section"
-            | "span"
-    ) {
-        return true;
-    }
+    tree.with_node(id, |node| {
+        let Some(name) = node.as_element() else {
+            return false;
+        };
+        if name.ns != ns!(html) {
+            return false;
+        }
+        let local = name.local.as_ref();
+        if matches!(
+            local,
+            "article"
+                | "aside"
+                | "blockquote"
+                | "body"
+                | "div"
+                | "footer"
+                | "h1"
+                | "h2"
+                | "h3"
+                | "h4"
+                | "h5"
+                | "h6"
+                | "header"
+                | "main"
+                | "nav"
+                | "p"
+                | "section"
+                | "span"
+        ) {
+            return true;
+        }
 
-    let mut chars = local.chars();
-    if !chars.next().is_some_and(|first| first.is_ascii_lowercase())
-        || !local.contains('-')
-        || local.chars().any(|ch| {
-            ch.is_ascii_uppercase()
-                || ch == '\0'
-                || matches!(
-                    ch,
-                    '\u{0009}' | '\u{000A}' | '\u{000C}' | '\u{000D}' | '\u{0020}'
-                )
-                || matches!(ch, '/' | '>')
-        })
-    {
-        return false;
-    }
-    !matches!(
-        local,
-        "annotation-xml"
-            | "color-profile"
-            | "font-face"
-            | "font-face-src"
-            | "font-face-uri"
-            | "font-face-format"
-            | "font-face-name"
-            | "missing-glyph"
-    )
+        let mut chars = local.chars();
+        if !chars.next().is_some_and(|first| first.is_ascii_lowercase())
+            || !local.contains('-')
+            || local.chars().any(|ch| {
+                ch.is_ascii_uppercase()
+                    || ch == '\0'
+                    || matches!(
+                        ch,
+                        '\u{0009}' | '\u{000A}' | '\u{000C}' | '\u{000D}' | '\u{0020}'
+                    )
+                    || matches!(ch, '/' | '>')
+            })
+        {
+            return false;
+        }
+        !matches!(
+            local,
+            "annotation-xml"
+                | "color-profile"
+                | "font-face"
+                | "font-face-src"
+                | "font-face-uri"
+                | "font-face-format"
+                | "font-face-name"
+                | "missing-glyph"
+        )
+    })
+    .unwrap_or(false)
 }
 
 /// The element name html5ever asks for while parsing. A `Ref` into the tree's
@@ -194,31 +194,31 @@ impl TreeSink for DomTree {
         attrs: Vec<HtmlAttribute>,
         flags: ElementFlags,
     ) -> NodeId {
+        let mut id_attr_index = None;
         let converted_attrs: Vec<Attribute> = if attrs.is_empty() {
             Vec::new()
         } else {
             let mut out = Vec::with_capacity(attrs.len());
-            for a in attrs {
+            for (idx, a) in attrs.into_iter().enumerate() {
+                let attr_name = adjusted_attribute_name(a.name);
+                if id_attr_index.is_none() && attr_name.local == local_name!("id") {
+                    id_attr_index = Some(idx);
+                }
                 out.push(Attribute {
-                    name: adjusted_attribute_name(a.name),
+                    name: attr_name,
                     value: a.value.as_ref().to_owned(),
                 });
             }
             out
         };
 
-        let template_contents = if flags.template {
-            Some(self.new_node(NodeData::Document))
-        } else {
-            None
-        };
-
-        self.new_node(NodeData::Element {
+        self.new_element_node(
             name,
-            attrs: converted_attrs,
-            template_contents,
-            mathml_annotation_xml_integration_point: flags.mathml_annotation_xml_integration_point,
-        })
+            converted_attrs,
+            flags.template,
+            flags.mathml_annotation_xml_integration_point,
+            id_attr_index,
+        )
     }
 
     fn create_comment(&self, text: StrTendril) -> NodeId {
@@ -297,16 +297,19 @@ impl TreeSink for DomTree {
         public_id: StrTendril,
         system_id: StrTendril,
     ) {
-        let doctype = self.new_node(NodeData::Doctype {
-            name: name.as_ref().to_owned(),
-            public_id: public_id.as_ref().to_owned(),
-            system_id: system_id.as_ref().to_owned(),
-        });
+        let doctype = self.new_node(NodeData::doctype(
+            name.as_ref().to_owned(),
+            public_id.as_ref().to_owned(),
+            system_id.as_ref().to_owned(),
+        ));
         let doc = self.document();
         self.append_child(doc, doctype);
     }
 
     fn add_attrs_if_missing(&self, target: &NodeId, attrs: Vec<HtmlAttribute>) {
+        if attrs.is_empty() {
+            return;
+        }
         self.with_node_mut(*target, |node| {
             if let NodeData::Element { attrs: existing, .. } = &mut node.data {
                 for attr in attrs {
@@ -328,9 +331,13 @@ impl TreeSink for DomTree {
     }
 
     fn reparent_children(&self, node: &NodeId, new_parent: &NodeId) {
-        let children = self.children(*node);
-        for child_id in children {
-            self.append_child(*new_parent, child_id);
+        if node == new_parent {
+            return;
+        }
+        while let Some(child_id) = self.with_node(*node, |n| n.first_child).flatten() {
+            if !self.append_child_checked(*new_parent, child_id) {
+                break;
+            }
         }
     }
 
@@ -340,27 +347,7 @@ impl TreeSink for DomTree {
                 self.insert_before(*sibling, node_id);
             }
             NodeOrText::AppendText(text) => {
-                let prev_text_id = {
-                    let node = self.get_node(*sibling);
-                    node.and_then(|n| n.prev_sibling).and_then(|prev_id| {
-                        let prev = self.get_node(prev_id);
-                        prev.and_then(|p| if p.is_text() { Some(prev_id) } else { None })
-                    })
-                };
-
-                if let Some(prev_text_id) = prev_text_id {
-                    self.with_node_mut(prev_text_id, |node| {
-                        if let NodeData::Text { contents } = &mut node.data {
-                            contents.push_str(&text);
-                        }
-                    });
-                    return;
-                }
-
-                let text_id = self.new_node(NodeData::Text {
-                    contents: text.to_string(),
-                });
-                self.insert_before(*sibling, text_id);
+                self.append_text_before_sibling(*sibling, &text);
             }
         }
     }
@@ -722,7 +709,7 @@ mod tests {
         let tree = parse_html("<!DOCTYPE html><html><body>Hello</body></html>");
         let first_child = tree.children(tree.document())[0];
         let node = tree.get_node(first_child).unwrap();
-        assert!(matches!(node.data, NodeData::Doctype { .. }));
+        assert!(matches!(node.data, NodeData::Doctype(_)));
     }
 
     #[test]

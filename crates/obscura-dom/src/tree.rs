@@ -6,6 +6,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::hash::{BuildHasherDefault, Hasher};
+use std::num::NonZeroU32;
 use std::sync::{Arc, Weak};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -85,26 +86,43 @@ impl Hasher for FxHasher {
 pub(crate) type FxHashMap<K, V> = HashMap<K, V, BuildHasherDefault<FxHasher>>;
 pub(crate) type FxHashSet<K> = HashSet<K, BuildHasherDefault<FxHasher>>;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub struct NodeId(pub(crate) u32);
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub struct NodeId(pub(crate) NonZeroU32);
 
 impl NodeId {
-    pub fn new(val: u32) -> Self {
-        NodeId(val)
+    #[inline]
+    pub const fn new(val: u32) -> Self {
+        // Encode `0..=u32::MAX - 1` as `1..=u32::MAX` so `Option<NodeId>` uses
+        // the zero niche (4 bytes instead of 8). Saturating at `u32::MAX` keeps
+        // out-of-bounds sentinels like `NodeId::new(u32::MAX)` non-panicking
+        // and strictly out of range for any arena slice.
+        let encoded = val.saturating_add(1);
+        match NonZeroU32::new(encoded) {
+            Some(nz) => NodeId(nz),
+            None => unreachable!(),
+        }
     }
 
-    pub fn index(self) -> usize {
-        self.0 as usize
+    #[inline]
+    pub const fn index(self) -> usize {
+        (self.0.get() - 1) as usize
     }
 
-    pub fn raw(self) -> u32 {
-        self.0
+    #[inline]
+    pub const fn raw(self) -> u32 {
+        self.0.get() - 1
+    }
+}
+
+impl fmt::Debug for NodeId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_tuple("NodeId").field(&self.raw()).finish()
     }
 }
 
 impl fmt::Display for NodeId {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "NodeId({})", self.0)
+        write!(f, "NodeId({})", self.raw())
     }
 }
 
@@ -174,14 +192,19 @@ impl Attribute {
     }
 }
 
+/// Boxed payload for `NodeData::Doctype` so three rarely-used `String`s (72 B)
+/// do not inflate every Element and Text node in the arena.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DoctypeData {
+    pub name: String,
+    pub public_id: String,
+    pub system_id: String,
+}
+
 #[derive(Clone, Debug)]
 pub enum NodeData {
     Document,
-    Doctype {
-        name: String,
-        public_id: String,
-        system_id: String,
-    },
+    Doctype(Box<DoctypeData>),
     Element {
         name: QualName,
         attrs: Vec<Attribute>,
@@ -198,6 +221,39 @@ pub enum NodeData {
         target: String,
         data: String,
     },
+}
+
+impl NodeData {
+    /// Construct a boxed `Doctype` node payload.
+    pub fn doctype(name: String, public_id: String, system_id: String) -> Self {
+        Self::Doctype(Box::new(DoctypeData {
+            name,
+            public_id,
+            system_id,
+        }))
+    }
+}
+
+pub(crate) const NODE_KIND_FREE: u8 = 0;
+pub(crate) const NODE_KIND_DOCUMENT: u8 = 1;
+pub(crate) const NODE_KIND_DOCTYPE: u8 = 2;
+pub(crate) const NODE_KIND_ELEMENT: u8 = 3;
+pub(crate) const NODE_KIND_TEXT: u8 = 4;
+pub(crate) const NODE_KIND_COMMENT: u8 = 5;
+pub(crate) const NODE_KIND_PI: u8 = 6;
+pub(crate) const NODE_KIND_MASK: u8 = 0x07;
+pub(crate) const NODE_FLAG_HAS_CHILDREN: u8 = 0x80;
+
+#[inline]
+pub(crate) fn node_data_kind(data: &NodeData) -> u8 {
+    match data {
+        NodeData::Document => NODE_KIND_DOCUMENT,
+        NodeData::Doctype(_) => NODE_KIND_DOCTYPE,
+        NodeData::Element { .. } => NODE_KIND_ELEMENT,
+        NodeData::Text { .. } => NODE_KIND_TEXT,
+        NodeData::Comment { .. } => NODE_KIND_COMMENT,
+        NodeData::ProcessingInstruction { .. } => NODE_KIND_PI,
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -424,6 +480,13 @@ struct NodeAllocationGenerations {
 
 pub(crate) struct DomTreeInner {
     pub(crate) nodes: Vec<Option<Node>>,
+    /// Dense 1-byte-per-node kind + has-children side-table (`NODE_KIND_*` |
+    /// `NODE_FLAG_HAS_CHILDREN`), indexed identically to `nodes`.
+    pub(crate) node_kinds: Vec<u8>,
+    /// Dense 8-byte-per-node `(prev_sibling, next_sibling)` side-table so
+    /// element-only sibling walks and leaf non-element skips avoid loading
+    /// full `Node` cache lines.
+    pub(crate) sibling_links: Vec<(Option<NodeId>, Option<NodeId>)>,
     pub(crate) free_list: Vec<u32>,
     node_generations: Option<Box<NodeAllocationGenerations>>,
     pub(crate) document: NodeId,
@@ -461,8 +524,9 @@ impl DomTree {
 
     /// Allocate a `DomTree` with pre-sized node arena capacity.
     pub fn with_capacity(node_capacity: usize) -> Self {
+        let cap = node_capacity.max(1);
         let doc_node = Node {
-            id: NodeId(0),
+            id: NodeId::new(0),
             connected: true,
             parent: None,
             first_child: None,
@@ -471,8 +535,12 @@ impl DomTree {
             next_sibling: None,
             data: NodeData::Document,
         };
-        let mut nodes = Vec::with_capacity(node_capacity.max(1));
+        let mut nodes = Vec::with_capacity(cap);
         nodes.push(Some(doc_node));
+        let mut node_kinds = Vec::with_capacity(cap);
+        node_kinds.push(NODE_KIND_DOCUMENT);
+        let mut sibling_links = Vec::with_capacity(cap);
+        sibling_links.push((None, None));
         DomTree {
             parsed_fragments: RefCell::new(Vec::new()),
             parser_depth_cache: Cell::new(None),
@@ -485,9 +553,11 @@ impl DomTree {
             form_cache_observers: RefCell::new(Vec::new()),
             inner: RefCell::new(DomTreeInner {
                 nodes,
+                node_kinds,
+                sibling_links,
                 free_list: Vec::new(),
                 node_generations: None,
-                document: NodeId(0),
+                document: NodeId::new(0),
                 id_index: FxHashMap::default(),
                 element_name_hashes: if node_capacity > 1 {
                     FxHashSet::with_capacity_and_hasher(32, BuildHasherDefault::default())
@@ -1146,6 +1216,21 @@ impl DomTree {
             .contains(&local.precomputed_hash())
     }
 
+    #[inline]
+    fn alloc_slot(inner: &mut DomTreeInner) -> (NodeId, bool) {
+        if let Some(slot) = inner.free_list.pop() {
+            let id = NodeId::new(slot);
+            let generations = inner.node_generations
+                .get_or_insert_with(|| Box::new(NodeAllocationGenerations::default()));
+            generations.next = generations.next.wrapping_add(1).max(1);
+            let generation = generations.next;
+            generations.reused.insert(id, generation);
+            (id, true)
+        } else {
+            (NodeId::new(inner.nodes.len() as u32), false)
+        }
+    }
+
     pub fn new_node(&self, data: NodeData) -> NodeId {
         self.new_node_inner(&mut self.borrow_inner_mut(), data)
     }
@@ -1153,16 +1238,8 @@ impl DomTree {
     #[inline]
     fn new_node_inner(&self, inner: &mut DomTreeInner, data: NodeData) -> NodeId {
         self.note_mutation();
-        let id = if let Some(slot) = inner.free_list.pop() {
-            let generations = inner.node_generations
-                .get_or_insert_with(|| Box::new(NodeAllocationGenerations::default()));
-            generations.next = generations.next.wrapping_add(1).max(1);
-            let generation = generations.next;
-            generations.reused.insert(NodeId(slot), generation);
-            NodeId(slot)
-        } else {
-            NodeId(inner.nodes.len() as u32)
-        };
+        let (id, reused) = Self::alloc_slot(inner);
+        let kind = node_data_kind(&data);
 
         if let NodeData::Element { ref name, ref attrs, .. } = data {
             inner.element_name_hashes.insert(name.local.precomputed_hash());
@@ -1188,10 +1265,92 @@ impl DomTree {
             next_sibling: None,
             data,
         };
-        if reused_slot.is_some() {
-            inner.nodes[id.index()] = Some(node);
+        if reused {
+            let idx = id.index();
+            inner.nodes[idx] = Some(node);
+            inner.node_kinds[idx] = kind;
+            inner.sibling_links[idx] = (None, None);
         } else {
             inner.nodes.push(Some(node));
+            inner.node_kinds.push(kind);
+            inner.sibling_links.push((None, None));
+        }
+        id
+    }
+
+    /// Parser fast path for creating an element node in a single arena borrow,
+    /// avoiding a second linear scan over `attrs` for `id` indexing and
+    /// allocating `<template>` contents in the same borrow when needed.
+    pub(crate) fn new_element_node(
+        &self,
+        name: QualName,
+        attrs: Vec<Attribute>,
+        is_template: bool,
+        mathml_annotation_xml_integration_point: bool,
+        id_attr_index: Option<usize>,
+    ) -> NodeId {
+        let mut inner = self.borrow_inner_mut();
+        let template_contents = if is_template {
+            let (tpl_id, tpl_reused) = Self::alloc_slot(&mut inner);
+            let tpl_node = Node {
+                id: tpl_id,
+                connected: false,
+                parent: None,
+                first_child: None,
+                last_child: None,
+                prev_sibling: None,
+                next_sibling: None,
+                data: NodeData::Document,
+            };
+            if tpl_reused {
+                let idx = tpl_id.index();
+                inner.nodes[idx] = Some(tpl_node);
+                inner.node_kinds[idx] = NODE_KIND_DOCUMENT;
+                inner.sibling_links[idx] = (None, None);
+            } else {
+                inner.nodes.push(Some(tpl_node));
+                inner.node_kinds.push(NODE_KIND_DOCUMENT);
+                inner.sibling_links.push((None, None));
+            }
+            Some(tpl_id)
+        } else {
+            None
+        };
+
+        let (id, reused) = Self::alloc_slot(&mut inner);
+        inner.element_name_hashes.insert(name.local.precomputed_hash());
+        if let Some(attr_idx) = id_attr_index {
+            if let Some(id_attr) = attrs.get(attr_idx) {
+                if !inner.id_index.contains_key(&id_attr.value) {
+                    inner.id_index.insert(id_attr.value.clone(), id);
+                }
+            }
+        }
+
+        let node = Node {
+            id,
+            connected: false,
+            parent: None,
+            first_child: None,
+            last_child: None,
+            prev_sibling: None,
+            next_sibling: None,
+            data: NodeData::Element {
+                name,
+                attrs,
+                template_contents,
+                mathml_annotation_xml_integration_point,
+            },
+        };
+        if reused {
+            let idx = id.index();
+            inner.nodes[idx] = Some(node);
+            inner.node_kinds[idx] = NODE_KIND_ELEMENT;
+            inner.sibling_links[idx] = (None, None);
+        } else {
+            inner.nodes.push(Some(node));
+            inner.node_kinds.push(NODE_KIND_ELEMENT);
+            inner.sibling_links.push((None, None));
         }
         id
     }
@@ -1312,6 +1471,18 @@ impl DomTree {
             None
         };
         let result = inner.nodes.get_mut(id.index())?.as_mut().map(f);
+        let synced = inner.nodes.get(id.index()).and_then(Option::as_ref).map(|node| {
+            let mut kind = node_data_kind(&node.data);
+            if node.first_child.is_some() {
+                kind |= NODE_FLAG_HAS_CHILDREN;
+            }
+            (kind, (node.prev_sibling, node.next_sibling))
+        });
+        if let Some((kind, links)) = synced {
+            let idx = id.index();
+            inner.node_kinds[idx] = kind;
+            inner.sibling_links[idx] = links;
+        }
         if !inner.parser_form_owners.is_empty() && inner.parser_form_owners.contains_key(&id)
             && inner.nodes.get(id.index())?.as_ref()?.get_attribute("form") != old_form.as_deref() {
             inner.parser_form_owners.remove(&id);
@@ -1501,7 +1672,8 @@ impl DomTree {
         }
 
         let mark_leaf_connected = parent_connected && !child_connected && !child_can_be_ancestor;
-        if let Some(Some(child)) = inner.nodes.get_mut(child_id.index()) {
+        let child_idx = child_id.index();
+        if let Some(Some(child)) = inner.nodes.get_mut(child_idx) {
             child.parent = Some(parent_id);
             child.prev_sibling = old_last;
             child.next_sibling = None;
@@ -1509,19 +1681,24 @@ impl DomTree {
                 child.connected = true;
             }
         }
+        inner.sibling_links[child_idx] = (old_last, None);
 
         if let Some(old_last_id) = old_last {
-            if let Some(Some(old_last_node)) = inner.nodes.get_mut(old_last_id.index()) {
+            let old_idx = old_last_id.index();
+            if let Some(Some(old_last_node)) = inner.nodes.get_mut(old_idx) {
                 old_last_node.next_sibling = Some(child_id);
             }
+            inner.sibling_links[old_idx].1 = Some(child_id);
         }
 
-        if let Some(Some(parent)) = inner.nodes.get_mut(parent_id.index()) {
+        let parent_idx = parent_id.index();
+        if let Some(Some(parent)) = inner.nodes.get_mut(parent_idx) {
             if parent.first_child.is_none() {
                 parent.first_child = Some(child_id);
             }
             parent.last_child = Some(child_id);
         }
+        inner.node_kinds[parent_idx] |= NODE_FLAG_HAS_CHILDREN;
         if parent_connected && !child_connected && child_can_be_ancestor {
             Self::connect_inserted_subtree(inner, child_id);
         }
@@ -1621,24 +1798,31 @@ impl DomTree {
 
         let mut inner = self.borrow_inner_mut();
 
-        if let Some(Some(node)) = inner.nodes.get_mut(new_sibling_id.index()) {
+        let new_idx = new_sibling_id.index();
+        if let Some(Some(node)) = inner.nodes.get_mut(new_idx) {
             node.parent = Some(parent_id);
             node.prev_sibling = prev_id;
             node.next_sibling = Some(existing_id);
         }
+        inner.sibling_links[new_idx] = (prev_id, Some(existing_id));
         Self::invalidate_cssom_source(&mut inner, parent_id);
 
-        if let Some(Some(node)) = inner.nodes.get_mut(existing_id.index()) {
+        let existing_idx = existing_id.index();
+        if let Some(Some(node)) = inner.nodes.get_mut(existing_idx) {
             node.prev_sibling = Some(new_sibling_id);
         }
+        inner.sibling_links[existing_idx].0 = Some(new_sibling_id);
 
         if let Some(prev) = prev_id {
-            if let Some(Some(node)) = inner.nodes.get_mut(prev.index()) {
+            let prev_idx = prev.index();
+            if let Some(Some(node)) = inner.nodes.get_mut(prev_idx) {
                 node.next_sibling = Some(new_sibling_id);
             }
+            inner.sibling_links[prev_idx].1 = Some(new_sibling_id);
         } else if let Some(Some(parent)) = inner.nodes.get_mut(parent_id.index()) {
             parent.first_child = Some(new_sibling_id);
         }
+        inner.node_kinds[parent_id.index()] |= NODE_FLAG_HAS_CHILDREN;
         if parent_connected && !child_connected {
             Self::connect_inserted_subtree(&mut inner, new_sibling_id);
         }
@@ -1690,30 +1874,40 @@ impl DomTree {
         }
 
         if let Some(prev) = prev_id {
-            if let Some(Some(node)) = inner.nodes.get_mut(prev.index()) {
+            let prev_idx = prev.index();
+            if let Some(Some(node)) = inner.nodes.get_mut(prev_idx) {
                 node.next_sibling = next_id;
             }
+            inner.sibling_links[prev_idx].1 = next_id;
         } else if let Some(parent_id) = parent_id {
-            if let Some(Some(parent)) = inner.nodes.get_mut(parent_id.index()) {
+            let parent_idx = parent_id.index();
+            if let Some(Some(parent)) = inner.nodes.get_mut(parent_idx) {
                 parent.first_child = next_id;
+            }
+            if next_id.is_none() {
+                inner.node_kinds[parent_idx] &= !NODE_FLAG_HAS_CHILDREN;
             }
         }
 
         if let Some(next) = next_id {
-            if let Some(Some(node)) = inner.nodes.get_mut(next.index()) {
+            let next_idx = next.index();
+            if let Some(Some(node)) = inner.nodes.get_mut(next_idx) {
                 node.prev_sibling = prev_id;
             }
+            inner.sibling_links[next_idx].0 = prev_id;
         } else if let Some(parent_id) = parent_id {
             if let Some(Some(parent)) = inner.nodes.get_mut(parent_id.index()) {
                 parent.last_child = prev_id;
             }
         }
 
-        if let Some(Some(node)) = inner.nodes.get_mut(node_id.index()) {
+        let node_idx = node_id.index();
+        if let Some(Some(node)) = inner.nodes.get_mut(node_idx) {
             node.parent = None;
             node.prev_sibling = None;
             node.next_sibling = None;
         }
+        inner.sibling_links[node_idx] = (None, None);
     }
 
     /// Detach a node from its parent AND remove it (and all descendants)
@@ -1795,13 +1989,16 @@ impl DomTree {
             });
         }
         for id in nodes_to_remove {
-            if matches!(inner.nodes.get(id.index()), Some(Some(_))) {
+            let idx = id.index();
+            if matches!(inner.nodes.get(idx), Some(Some(_))) {
                 inner.form_controls.remove(&id);
                 if let Some(metadata) = inner.node_generations.as_mut() {
                     metadata.parser_started_scripts.remove(&id);
                 }
-                inner.nodes[id.index()] = None;
-                inner.free_list.push(id.0);
+                inner.nodes[idx] = None;
+                inner.node_kinds[idx] = NODE_KIND_FREE;
+                inner.sibling_links[idx] = (None, None);
+                inner.free_list.push(id.raw());
             }
         }
     }
@@ -1863,7 +2060,21 @@ impl DomTree {
     }
 
     pub fn element_child_from_edge(&self, parent: NodeId, last: bool) -> Option<NodeId> {
-        self.find_child_from_edge(parent, last, Node::is_element)
+        let inner = self.inner.borrow();
+        let parent_node = inner.nodes.get(parent.index())?.as_ref()?;
+        let mut child = if last { parent_node.last_child } else { parent_node.first_child };
+        let kinds = inner.node_kinds.as_slice();
+        let links = inner.sibling_links.as_slice();
+        for _ in 0..inner.nodes.len() {
+            let id = child?;
+            let idx = id.index();
+            if (*kinds.get(idx)? & NODE_KIND_MASK) == NODE_KIND_ELEMENT {
+                return Some(id);
+            }
+            let pair = *links.get(idx)?;
+            child = if last { pair.0 } else { pair.1 };
+        }
+        None
     }
 
     fn find_child_from_edge(&self, parent: NodeId, last: bool, mut matches: impl FnMut(&Node) -> bool) -> Option<NodeId> {
@@ -2676,12 +2887,15 @@ impl DomTree {
         };
 
         if let Some(last_child_id) = old_last {
-            if let Some(Some(node)) = inner.nodes.get_mut(last_child_id.index()) {
-                if let NodeData::Text { contents } = &mut node.data {
-                    self.mutation_generation
-                        .set(self.mutation_generation.get().wrapping_add(1));
-                    contents.push_str(text);
-                    return;
+            let last_idx = last_child_id.index();
+            if (inner.node_kinds[last_idx] & NODE_KIND_MASK) == NODE_KIND_TEXT {
+                if let Some(Some(node)) = inner.nodes.get_mut(last_idx) {
+                    if let NodeData::Text { contents } = &mut node.data {
+                        self.mutation_generation
+                            .set(self.mutation_generation.get().wrapping_add(1));
+                        contents.push_str(text);
+                        return;
+                    }
                 }
             }
         }
@@ -2691,19 +2905,8 @@ impl DomTree {
             .set(self.mutation_generation.get().wrapping_add(1));
         self.invalidate_form_caches();
 
-        let reused_slot = inner.free_list.pop();
-        let text_id = if let Some(slot) = reused_slot {
-            let generations = inner
-                .node_generations
-                .get_or_insert_with(|| Box::new(NodeAllocationGenerations::default()));
-            generations.next = generations.next.wrapping_add(1).max(1);
-            let generation = generations.next;
-            generations.reused.insert(NodeId(slot), generation);
-            NodeId(slot)
-        } else {
-            NodeId(inner.nodes.len() as u32)
-        };
-
+        let (text_id, reused) = Self::alloc_slot(&mut inner);
+        let text_idx = text_id.index();
         let node = Node {
             id: text_id,
             connected: parent_connected,
@@ -2716,10 +2919,14 @@ impl DomTree {
                 contents: text.to_owned(),
             },
         };
-        if reused_slot.is_some() {
-            inner.nodes[text_id.index()] = Some(node);
+        if reused {
+            inner.nodes[text_idx] = Some(node);
+            inner.node_kinds[text_idx] = NODE_KIND_TEXT;
+            inner.sibling_links[text_idx] = (old_last, None);
         } else {
             inner.nodes.push(Some(node));
+            inner.node_kinds.push(NODE_KIND_TEXT);
+            inner.sibling_links.push((old_last, None));
         }
 
         if !inner.external_stylesheets.is_empty() {
@@ -2727,17 +2934,55 @@ impl DomTree {
         }
 
         if let Some(old_last_id) = old_last {
-            if let Some(Some(old_last_node)) = inner.nodes.get_mut(old_last_id.index()) {
+            let old_idx = old_last_id.index();
+            if let Some(Some(old_last_node)) = inner.nodes.get_mut(old_idx) {
                 old_last_node.next_sibling = Some(text_id);
             }
+            inner.sibling_links[old_idx].1 = Some(text_id);
         }
 
-        if let Some(Some(parent)) = inner.nodes.get_mut(parent_id.index()) {
+        let parent_idx = parent_id.index();
+        if let Some(Some(parent)) = inner.nodes.get_mut(parent_idx) {
             if parent.first_child.is_none() {
                 parent.first_child = Some(text_id);
             }
             parent.last_child = Some(text_id);
         }
+        inner.node_kinds[parent_idx] |= NODE_FLAG_HAS_CHILDREN;
+    }
+
+    /// Coalesce text into `sibling`'s preceding `Text` sibling in a single
+    /// borrow without cloning `Node`s, or allocate and insert a new `Text`
+    /// node before `sibling`.
+    pub(crate) fn append_text_before_sibling(&self, sibling: NodeId, text: &str) {
+        {
+            let mut inner = self.inner.borrow_mut();
+            if let Some(prev_id) = inner.sibling_links.get(sibling.index()).and_then(|l| l.0) {
+                let prev_idx = prev_id.index();
+                if inner
+                    .node_kinds
+                    .get(prev_idx)
+                    .is_some_and(|&k| (k & NODE_KIND_MASK) == NODE_KIND_TEXT)
+                {
+                    self.parser_depth_cache.set(None);
+                    self.mutation_generation
+                        .set(self.mutation_generation.get().wrapping_add(1));
+                    if !inner.external_stylesheets.is_empty() {
+                        Self::invalidate_cssom_source(&mut inner, prev_id);
+                    }
+                    if let Some(Some(node)) = inner.nodes.get_mut(prev_idx) {
+                        if let NodeData::Text { contents } = &mut node.data {
+                            contents.push_str(text);
+                            return;
+                        }
+                    }
+                }
+            }
+        }
+        let text_id = self.new_node(NodeData::Text {
+            contents: text.to_owned(),
+        });
+        self.insert_before(sibling, text_id);
     }
 
     /// The node whose children are a parsed fragment's top-level nodes: the
@@ -4587,5 +4832,104 @@ mod tests {
             "ancestors() must stay bounded on a cyclic parent chain, got {}",
             ancestors.len()
         );
+    }
+
+    #[test]
+    fn node_size_and_niche_invariants() {
+        assert_eq!(std::mem::size_of::<NodeId>(), 4);
+        assert_eq!(std::mem::size_of::<Option<NodeId>>(), 4);
+        assert!(
+            std::mem::size_of::<NodeData>() <= 56,
+            "NodeData unexpectedly grew to {} B",
+            std::mem::size_of::<NodeData>()
+        );
+        assert!(
+            std::mem::size_of::<Node>() <= 88,
+            "Node unexpectedly grew to {} B",
+            std::mem::size_of::<Node>()
+        );
+        assert_eq!(
+            std::mem::size_of::<Option<Node>>(),
+            std::mem::size_of::<Node>(),
+            "Option<Node> must use Node's niche with zero extra discriminant bytes"
+        );
+        assert_eq!(NodeId::new(0).raw(), 0);
+        assert_eq!(NodeId::new(0).index(), 0);
+        assert_eq!(NodeId::new(42).raw(), 42);
+        assert_eq!(format!("{:?}", NodeId::new(7)), "NodeId(7)");
+        assert_eq!(format!("{}", NodeId::new(7)), "NodeId(7)");
+        // Out-of-bounds sentinel must not panic or alias Document(0).
+        let sentinel = NodeId::new(u32::MAX);
+        assert_ne!(sentinel, NodeId::new(0));
+        assert!(DomTree::new().get_node(sentinel).is_none());
+    }
+
+    #[test]
+    fn node_kinds_and_sibling_links_stay_synchronized_across_mutations() {
+        let tree = DomTree::new();
+        let doc = tree.document();
+        let dt = tree.new_node(NodeData::doctype("html".into(), String::new(), String::new()));
+        let div = tree.new_node(NodeData::Element {
+            name: QualName::new(None, ns!(html), local_name!("div")),
+            attrs: vec![],
+            template_contents: None,
+            mathml_annotation_xml_integration_point: false,
+        });
+        let span = tree.new_node(NodeData::Element {
+            name: QualName::new(None, ns!(html), local_name!("span")),
+            attrs: vec![],
+            template_contents: None,
+            mathml_annotation_xml_integration_point: false,
+        });
+        tree.append_child(doc, dt);
+        tree.append_child(doc, div);
+        tree.append_text(div, "hello");
+        tree.append_child(div, span);
+        tree.append_text_before_sibling(span, " world");
+        let comment = tree.new_node(NodeData::Comment { contents: "c".into() });
+        tree.insert_before(span, comment);
+
+        let verify = |tree: &DomTree| {
+            let inner = tree.inner.borrow();
+            assert_eq!(inner.node_kinds.len(), inner.nodes.len());
+            assert_eq!(inner.sibling_links.len(), inner.nodes.len());
+            for (idx, slot) in inner.nodes.iter().enumerate() {
+                match slot {
+                    None => {
+                        assert_eq!(inner.node_kinds[idx], NODE_KIND_FREE);
+                        assert_eq!(inner.sibling_links[idx], (None, None));
+                    }
+                    Some(node) => {
+                        let expected_kind = node_data_kind(&node.data)
+                            | if node.first_child.is_some() { NODE_FLAG_HAS_CHILDREN } else { 0 };
+                        assert_eq!(inner.node_kinds[idx], expected_kind, "kind mismatch at {idx}");
+                        assert_eq!(
+                            inner.sibling_links[idx],
+                            (node.prev_sibling, node.next_sibling),
+                            "sibling_links mismatch at {idx}"
+                        );
+                    }
+                }
+            }
+        };
+
+        verify(&tree);
+        assert_eq!(tree.element_child_from_edge(div, false), Some(span));
+        assert_eq!(tree.element_child_from_edge(div, true), Some(span));
+        tree.detach(comment);
+        verify(&tree);
+        tree.remove(comment);
+        verify(&tree);
+        // Reuse freed slot
+        let p = tree.new_node(NodeData::Element {
+            name: QualName::new(None, ns!(html), local_name!("p")),
+            attrs: vec![],
+            template_contents: None,
+            mathml_annotation_xml_integration_point: false,
+        });
+        tree.append_child(div, p);
+        verify(&tree);
+        assert_eq!(tree.element_child_from_edge(div, false), Some(span));
+        assert_eq!(tree.element_child_from_edge(div, true), Some(p));
     }
 }

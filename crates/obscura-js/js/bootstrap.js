@@ -3996,6 +3996,12 @@ class Node {
         return;
       }
     }
+    if (!_hasMutationObservers() && !_foreignDocumentCount && _isNodeIndex(this._nid)) {
+      if (__obscuraCore.ops.op_dom_set_text_content(this._nid, value, _realmFrameId) === 1) {
+        _noteDomMutation(true);
+        return;
+      }
+    }
     _replaceNodeText(this, value);
   }
   get nodeValue() {
@@ -4441,6 +4447,14 @@ class DOMTokenList {
     if (_ASCII_WS_TEST_RE.test(tok)) throw new DOMException("The token provided contains HTML space characters, which are not valid in tokens.", "InvalidCharacterError");
     const el = this._el;
     const attr = this._attr;
+    if (attr === "class" && !_hasMutationObservers() && el && _isNodeIndex(el._nid)) {
+      const mode = force === undefined ? -1 : (force ? 1 : 0);
+      const res = __obscuraCore.ops.op_dom_classlist_toggle(el._nid, tok, mode, _realmFrameId);
+      if (res === 0 || res === 1) {
+        _notifyDomMutation();
+        return res === 1;
+      }
+    }
     const raw = el.getAttribute(attr);
     if (!raw) {
       if (force === false) return false;

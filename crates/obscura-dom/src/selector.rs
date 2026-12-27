@@ -15,7 +15,10 @@ use selectors::parser::{self, ParseRelative, SelectorParseErrorKind};
 use selectors::visitor::SelectorVisitor;
 use selectors::{Element, OpaqueElement, SelectorList};
 
-use crate::tree::{DomTree, DomTreeInner, FxHashMap, Node, NodeData, NodeId};
+use crate::tree::{
+    DomTree, DomTreeInner, FxHashMap, Node, NodeData, NodeId, NODE_FLAG_HAS_CHILDREN,
+    NODE_KIND_ELEMENT, NODE_KIND_FREE, NODE_KIND_MASK,
+};
 
 #[inline]
 fn djb2_hash(bytes: &[u8]) -> u32 {
@@ -396,8 +399,9 @@ impl<'a> Element for DomElement<'a> {
     }
 
     fn parent_element(&self) -> Option<Self> {
-        let parent_id = self.tree.with_node(self.node_id, |node| node.parent)??;
-        if self.tree.with_node(parent_id, |parent| parent.is_element())? {
+        let inner = self.tree.borrow_inner();
+        let parent_id = inner.nodes.get(self.node_id.index())?.as_ref()?.parent?;
+        if (*inner.node_kinds.get(parent_id.index())? & NODE_KIND_MASK) == NODE_KIND_ELEMENT {
             Some(DomElement::new(self.tree, parent_id))
         } else {
             None
@@ -426,43 +430,46 @@ impl<'a> Element for DomElement<'a> {
     }
 
     fn prev_sibling_element(&self) -> Option<Self> {
-        let mut current = self.tree.with_node(self.node_id, |node| node.prev_sibling)?;
+        let inner = self.tree.borrow_inner();
+        let kinds = inner.node_kinds.as_slice();
+        let links = inner.sibling_links.as_slice();
+        let mut current = links.get(self.node_id.index())?.0;
         while let Some(sibling_id) = current {
-            let (is_element, previous) = self.tree.with_node(sibling_id, |sibling| {
-                (sibling.is_element(), sibling.prev_sibling)
-            })?;
-            if is_element {
+            let idx = sibling_id.index();
+            if (*kinds.get(idx)? & NODE_KIND_MASK) == NODE_KIND_ELEMENT {
                 return Some(DomElement::new(self.tree, sibling_id));
             }
-            current = previous;
+            current = links.get(idx)?.0;
         }
         None
     }
 
     fn next_sibling_element(&self) -> Option<Self> {
-        let mut current = self.tree.with_node(self.node_id, |node| node.next_sibling)?;
+        let inner = self.tree.borrow_inner();
+        let kinds = inner.node_kinds.as_slice();
+        let links = inner.sibling_links.as_slice();
+        let mut current = links.get(self.node_id.index())?.1;
         while let Some(sibling_id) = current {
-            let (is_element, next) = self.tree.with_node(sibling_id, |sibling| {
-                (sibling.is_element(), sibling.next_sibling)
-            })?;
-            if is_element {
+            let idx = sibling_id.index();
+            if (*kinds.get(idx)? & NODE_KIND_MASK) == NODE_KIND_ELEMENT {
                 return Some(DomElement::new(self.tree, sibling_id));
             }
-            current = next;
+            current = links.get(idx)?.1;
         }
         None
     }
 
     fn first_element_child(&self) -> Option<Self> {
-        let mut current = self.tree.with_node(self.node_id, |node| node.first_child)?;
+        let inner = self.tree.borrow_inner();
+        let mut current = inner.nodes.get(self.node_id.index())?.as_ref()?.first_child;
+        let kinds = inner.node_kinds.as_slice();
+        let links = inner.sibling_links.as_slice();
         while let Some(child_id) = current {
-            let (is_element, next) = self.tree.with_node(child_id, |child| {
-                (child.is_element(), child.next_sibling)
-            })?;
-            if is_element {
+            let idx = child_id.index();
+            if (*kinds.get(idx)? & NODE_KIND_MASK) == NODE_KIND_ELEMENT {
                 return Some(DomElement::new(self.tree, child_id));
             }
-            current = next;
+            current = links.get(idx)?.1;
         }
         None
     }
@@ -774,8 +781,7 @@ impl<'a> Element for BorrowedDomElement<'a> {
     #[inline]
     fn parent_element(&self) -> Option<Self> {
         let parent_id = self.node()?.parent?;
-        let parent = self.inner.nodes.get(parent_id.index())?.as_ref()?;
-        if parent.is_element() {
+        if (*self.inner.node_kinds.get(parent_id.index())? & NODE_KIND_MASK) == NODE_KIND_ELEMENT {
             Some(Self::new(self.tree, self.inner, parent_id))
         } else {
             None
@@ -822,26 +828,30 @@ impl<'a> Element for BorrowedDomElement<'a> {
 
     #[inline]
     fn prev_sibling_element(&self) -> Option<Self> {
-        let mut current = self.node()?.prev_sibling;
+        let kinds = self.inner.node_kinds.as_slice();
+        let links = self.inner.sibling_links.as_slice();
+        let mut current = links.get(self.node_id.index())?.0;
         while let Some(sibling_id) = current {
-            let sibling = self.inner.nodes.get(sibling_id.index())?.as_ref()?;
-            if sibling.is_element() {
+            let idx = sibling_id.index();
+            if (*kinds.get(idx)? & NODE_KIND_MASK) == NODE_KIND_ELEMENT {
                 return Some(Self::new(self.tree, self.inner, sibling_id));
             }
-            current = sibling.prev_sibling;
+            current = links.get(idx)?.0;
         }
         None
     }
 
     #[inline]
     fn next_sibling_element(&self) -> Option<Self> {
-        let mut current = self.node()?.next_sibling;
+        let kinds = self.inner.node_kinds.as_slice();
+        let links = self.inner.sibling_links.as_slice();
+        let mut current = links.get(self.node_id.index())?.1;
         while let Some(sibling_id) = current {
-            let sibling = self.inner.nodes.get(sibling_id.index())?.as_ref()?;
-            if sibling.is_element() {
+            let idx = sibling_id.index();
+            if (*kinds.get(idx)? & NODE_KIND_MASK) == NODE_KIND_ELEMENT {
                 return Some(Self::new(self.tree, self.inner, sibling_id));
             }
-            current = sibling.next_sibling;
+            current = links.get(idx)?.1;
         }
         None
     }
@@ -849,12 +859,14 @@ impl<'a> Element for BorrowedDomElement<'a> {
     #[inline]
     fn first_element_child(&self) -> Option<Self> {
         let mut current = self.node()?.first_child;
+        let kinds = self.inner.node_kinds.as_slice();
+        let links = self.inner.sibling_links.as_slice();
         while let Some(child_id) = current {
-            let child = self.inner.nodes.get(child_id.index())?.as_ref()?;
-            if child.is_element() {
+            let idx = child_id.index();
+            if (*kinds.get(idx)? & NODE_KIND_MASK) == NODE_KIND_ELEMENT {
                 return Some(Self::new(self.tree, self.inner, child_id));
             }
-            current = child.next_sibling;
+            current = links.get(idx)?.1;
         }
         None
     }
@@ -1508,11 +1520,13 @@ fn walk_descendant_elements_inner(
     mut visit: impl FnMut(NodeId, &Node) -> bool,
 ) {
     let nodes = inner.nodes.as_slice();
+    let kinds = inner.node_kinds.as_slice();
+    let links = inner.sibling_links.as_slice();
     let mut next = nodes
         .get(root.index())
         .and_then(Option::as_ref)
         .and_then(|n| n.first_child);
-    let mut inline_stack = [NodeId(0); 32];
+    let mut inline_stack = [NodeId::new(0); 32];
     let mut inline_len = 0usize;
     let mut overflow_stack: Vec<NodeId> = Vec::new();
     let mut remaining = nodes.len();
@@ -1525,7 +1539,25 @@ fn walk_descendant_elements_inner(
             break;
         }
         remaining -= 1;
-        let Some(node) = nodes.get(desc_id.index()).and_then(Option::as_ref) else {
+        let idx = desc_id.index();
+        let kind = *kinds.get(idx).unwrap_or(&NODE_KIND_FREE);
+        let is_element = (kind & NODE_KIND_MASK) == NODE_KIND_ELEMENT;
+        // Fast-skip leaf non-elements (Text, Comment, Doctype, PI, Free) using
+        // the dense side-tables without loading the full `Node` cache line.
+        if !is_element && (kind & NODE_FLAG_HAS_CHILDREN) == 0 {
+            next = if let Some(sibling) = links.get(idx).and_then(|l| l.1) {
+                Some(sibling)
+            } else if !overflow_stack.is_empty() {
+                overflow_stack.pop()
+            } else if inline_len > 0 {
+                inline_len -= 1;
+                Some(inline_stack[inline_len])
+            } else {
+                None
+            };
+            continue;
+        }
+        let Some(node) = nodes.get(idx).and_then(Option::as_ref) else {
             next = if !overflow_stack.is_empty() {
                 overflow_stack.pop()
             } else if inline_len > 0 {
@@ -1536,7 +1568,7 @@ fn walk_descendant_elements_inner(
             };
             continue;
         };
-        if node.is_element() && !visit(desc_id, node) {
+        if is_element && !visit(desc_id, node) {
             break;
         }
         if let Some(child) = node.first_child {
@@ -2144,10 +2176,9 @@ impl Matcher {
     pub fn matches(&mut self, tree: &DomTree, nid: NodeId, compiled: &CompiledSelector) -> bool {
         let inner = tree.borrow_inner();
         if !inner
-            .nodes
+            .node_kinds
             .get(nid.index())
-            .and_then(Option::as_ref)
-            .is_some_and(Node::is_element)
+            .is_some_and(|&k| (k & NODE_KIND_MASK) == NODE_KIND_ELEMENT)
         {
             return false;
         }
@@ -2202,10 +2233,9 @@ impl Matcher {
     ) -> bool {
         let inner = tree.borrow_inner();
         if !inner
-            .nodes
+            .node_kinds
             .get(nid.index())
-            .and_then(Option::as_ref)
-            .is_some_and(Node::is_element)
+            .is_some_and(|&k| (k & NODE_KIND_MASK) == NODE_KIND_ELEMENT)
         {
             return false;
         }

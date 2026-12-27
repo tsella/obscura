@@ -4036,6 +4036,260 @@ fn op_dom_set_text_if_empty(
     })
 }
 
+/// Fast-path `node.textContent = value` for empty or single-text-child elements.
+///
+/// Updates an existing single `NodeData::Text` child in-place (or removes it when
+/// `text.is_empty()`), or appends a fresh text node on an empty element in one
+/// Rust crossing and returns `1`. Returns `0` when the parent contains element
+/// or multiple children so JS runs full subtree detachment, or `-1` on error.
+#[op2(fast)]
+fn op_dom_set_text_content(
+    state: &OpState,
+    parent_nid: u32,
+    #[string] text: &str,
+    frame_id: u32,
+) -> i32 {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let shared = frame_state(state, frame_id);
+        let mut gs = shared.borrow_mut();
+        let parent = NodeId::new(parent_nid);
+        enum Plan {
+            Empty,
+            SingleText(NodeId),
+            Complex,
+        }
+        let Some((plan, connected)) = gs.dom.as_ref().and_then(|dom| {
+            let (first, last) = dom.with_node(parent, |n| (n.first_child, n.last_child))?;
+            let plan = match (first, last) {
+                (None, _) => Plan::Empty,
+                (Some(only), Some(last_id)) if only == last_id => {
+                    let is_text = dom
+                        .with_node(only, |n| matches!(n.data, NodeData::Text { .. }))
+                        .unwrap_or(false);
+                    if is_text {
+                        Plan::SingleText(only)
+                    } else {
+                        Plan::Complex
+                    }
+                }
+                _ => Plan::Complex,
+            };
+            let connected = if !matches!(plan, Plan::Complex) {
+                node_is_connected(dom, parent)
+            } else {
+                false
+            };
+            Some((plan, connected))
+        }) else {
+            return -1;
+        };
+
+        match plan {
+            Plan::Complex => 0,
+            Plan::Empty => {
+                if text.is_empty() {
+                    return 1;
+                }
+                let Some(text_id) = gs.dom.as_ref().map(|dom| {
+                    dom.new_node(NodeData::Text {
+                        contents: text.to_string(),
+                    })
+                }) else {
+                    return -1;
+                };
+                if connected {
+                    gs.activity_generation = gs.activity_generation.wrapping_add(1);
+                    #[cfg(feature = "render")]
+                    {
+                        let retained = if gs.prepared_render.is_some() {
+                            gs.dom.as_ref().and_then(|dom| {
+                                if dom.containing_shadow_root(parent).is_some() {
+                                    return None;
+                                }
+                                Some(
+                                    obscura_render::TreeStyleMutation::Insert {
+                                        node: text_id,
+                                        old_parent: None,
+                                        new_parent: parent,
+                                    }
+                                    .into(),
+                                )
+                            })
+                        } else {
+                            None
+                        };
+                        note_render_invalidation(&mut gs, Some(text_id), Some(parent), retained);
+                    }
+                }
+                let Some(dom) = gs.dom.as_ref() else {
+                    return -1;
+                };
+                dom.append_child(parent, text_id);
+                if dom.with_node(text_id, |n| n.parent).flatten() == Some(parent) {
+                    1
+                } else {
+                    -1
+                }
+            }
+            Plan::SingleText(child_id) => {
+                if text.is_empty() {
+                    if connected {
+                        gs.activity_generation = gs.activity_generation.wrapping_add(1);
+                        #[cfg(feature = "render")]
+                        note_render_invalidation(&mut gs, Some(child_id), Some(parent), None);
+                    }
+                    if let Some(dom) = gs.dom.as_ref() {
+                        dom.remove_child(child_id);
+                    }
+                    return 1;
+                }
+                let changed = gs
+                    .dom
+                    .as_ref()
+                    .and_then(|dom| {
+                        dom.with_node_mut(child_id, |n| {
+                            if let NodeData::Text { contents } = &mut n.data {
+                                if contents.as_str() == text {
+                                    false
+                                } else {
+                                    contents.clear();
+                                    contents.push_str(text);
+                                    true
+                                }
+                            } else {
+                                false
+                            }
+                        })
+                    })
+                    .unwrap_or(false);
+                if changed && connected {
+                    gs.activity_generation = gs.activity_generation.wrapping_add(1);
+                    #[cfg(feature = "render")]
+                    note_render_invalidation(&mut gs, Some(child_id), Some(parent), None);
+                }
+                1
+            }
+        }
+    }))
+    .unwrap_or_else(|_| {
+        tracing::error!("op_dom_set_text_content panicked");
+        -1
+    })
+}
+
+/// Single-crossing `element.classList.toggle(token, force)` fast path for
+/// `class` attributes without active MutationObservers.
+///
+/// `force`: `-1` toggles, `0` forces removal (`false`), `1` forces addition (`true`).
+/// Returns `1` if `token` is present afterward, `0` if absent, or `-1` on fallback.
+#[op2(fast)]
+fn op_dom_classlist_toggle(
+    state: &OpState,
+    nid: u32,
+    #[string] token: &str,
+    force: i32,
+    frame_id: u32,
+) -> i32 {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if token.is_empty()
+            || token
+                .bytes()
+                .any(|b| matches!(b, b' ' | b'\t' | b'\n' | b'\x0C' | b'\r'))
+        {
+            return -1;
+        }
+        let shared = frame_state(state, frame_id);
+        let mut gs = shared.borrow_mut();
+        let node_id = NodeId::new(nid);
+
+        let outcome = gs.dom.as_ref().and_then(|dom| {
+            let (present_after, changed, old_val, new_val) = dom.with_node(node_id, |node| {
+                let raw = node.get_attribute("class").unwrap_or("");
+                let mut tokens: Vec<&str> = raw
+                    .split(|c: char| matches!(c, ' ' | '\t' | '\n' | '\x0C' | '\r'))
+                    .filter(|t| !t.is_empty())
+                    .collect();
+                // Deduplicate preserving first occurrence order (matching DOMTokenList).
+                let mut dedup: Vec<&str> = Vec::with_capacity(tokens.len() + 1);
+                for t in tokens.drain(..) {
+                    if !dedup.contains(&t) {
+                        dedup.push(t);
+                    }
+                }
+                let existing_idx = dedup.iter().position(|&t| t == token);
+                match (existing_idx, force) {
+                    (Some(_), 1) => (true, false, None, None),
+                    (None, 0) => (false, false, None, None),
+                    (Some(idx), _) => {
+                        dedup.remove(idx);
+                        let joined = dedup.join(" ");
+                        (false, true, Some(raw.to_string()), Some(joined))
+                    }
+                    (None, _) => {
+                        dedup.push(token);
+                        let joined = dedup.join(" ");
+                        (true, true, Some(raw.to_string()), Some(joined))
+                    }
+                }
+            })?;
+            let connected = if changed {
+                node_is_connected(dom, node_id)
+            } else {
+                false
+            };
+            Some((present_after, changed, connected, old_val, new_val))
+        });
+
+        let Some((present_after, changed, connected, old_val, new_val)) = outcome else {
+            return -1;
+        };
+        #[cfg(not(feature = "render"))]
+        let _ = old_val;
+
+        if changed {
+            let next = new_val.unwrap_or_default();
+            if connected {
+                gs.activity_generation = gs.activity_generation.wrapping_add(1);
+                #[cfg(feature = "render")]
+                {
+                    let retained = if gs.prepared_render.is_some() {
+                        gs.dom.as_ref().and_then(|dom| {
+                            if dom.containing_shadow_root(node_id).is_some()
+                                || obscura_render::dom::retained_attribute_mutation_kind(
+                                    dom, node_id, "class",
+                                ) == obscura_render::dom::RetainedAttributeMutationKind::Full
+                            {
+                                return None;
+                            }
+                            Some(
+                                obscura_render::AttributeStyleMutation {
+                                    node: node_id,
+                                    name: "class".to_string(),
+                                    old_value: old_val,
+                                    new_value: Some(next.clone()),
+                                }
+                                .into(),
+                            )
+                        })
+                    } else {
+                        None
+                    };
+                    note_render_invalidation(&mut gs, Some(node_id), None, retained);
+                }
+            }
+            if let Some(dom) = gs.dom.as_ref() {
+                dom.with_node_mut(node_id, |n| n.set_attribute("class", next));
+            }
+        }
+
+        if present_after { 1 } else { 0 }
+    }))
+    .unwrap_or_else(|_| {
+        tracing::error!("op_dom_classlist_toggle panicked");
+        -1
+    })
+}
+
 /// Fast-path `node.isConnected` avoiding `op_dom` string dispatch.
 #[op2(fast)]
 fn op_dom_is_connected(state: &OpState, nid: u32, frame_id: u32) -> bool {
@@ -4959,16 +5213,11 @@ fn op_dom_inner(shared: SharedState, cmd: String, arg1: String, arg2: String) ->
         "document_doctype" => {
             for cid in dom.children(dom.document()) {
                 if let Some(n) = dom.get_node(cid) {
-                    if let obscura_dom::NodeData::Doctype {
-                        name,
-                        public_id,
-                        system_id,
-                    } = &n.data
-                    {
+                    if let obscura_dom::NodeData::Doctype(dt) = &n.data {
                         return serde_json::json!({
-                            "name": name,
-                            "publicId": public_id,
-                            "systemId": system_id,
+                            "name": dt.name,
+                            "publicId": dt.public_id,
+                            "systemId": dt.system_id,
                             "nodeId": cid.index(),
                         })
                         .to_string();
@@ -5034,7 +5283,7 @@ fn op_dom_inner(shared: SharedState, cmd: String, arg1: String, arg2: String) ->
                 NodeData::Element { .. } => "1",
                 NodeData::Text { .. } => "3",
                 NodeData::Comment { .. } => "8",
-                NodeData::Doctype { .. } => "10",
+                NodeData::Doctype(_) => "10",
                 NodeData::ProcessingInstruction { .. } => "7",
             })
             .unwrap_or("0")
@@ -5048,7 +5297,7 @@ fn op_dom_inner(shared: SharedState, cmd: String, arg1: String, arg2: String) ->
                     NodeData::Element { name, .. } => name.local.as_ref().to_ascii_uppercase(),
                     NodeData::Text { .. } => "#text".to_string(),
                     NodeData::Comment { .. } => "#comment".to_string(),
-                    NodeData::Doctype { name, .. } => name.clone(),
+                    NodeData::Doctype(dt) => dt.name.clone(),
                     NodeData::ProcessingInstruction { target, .. } => target.clone(),
                 })
                 .unwrap_or_default();
@@ -5650,13 +5899,9 @@ fn op_dom_inner(shared: SharedState, cmd: String, arg1: String, arg2: String) ->
             // arg1 = name, arg2 = public_id. system_id stored only in the
             // JS wrapper since neither current WPT test reads it back from
             // the underlying tree.
-            dom.new_node(NodeData::Doctype {
-                name: arg1.clone(),
-                public_id: arg2.clone(),
-                system_id: String::new(),
-            })
-            .index()
-            .to_string()
+            dom.new_node(NodeData::doctype(arg1.clone(), arg2.clone(), String::new()))
+                .index()
+                .to_string()
         }
         "pi_target" => {
             let nid = arg1.parse::<u32>().unwrap_or(0);
@@ -5673,7 +5918,7 @@ fn op_dom_inner(shared: SharedState, cmd: String, arg1: String, arg2: String) ->
             let nid = arg1.parse::<u32>().unwrap_or(0);
             let val = dom
                 .with_node(NodeId::new(nid), |n| match &n.data {
-                    NodeData::Doctype { name, .. } => Some(name.clone()),
+                    NodeData::Doctype(dt) => Some(dt.name.clone()),
                     _ => None,
                 })
                 .flatten()
@@ -5684,7 +5929,7 @@ fn op_dom_inner(shared: SharedState, cmd: String, arg1: String, arg2: String) ->
             let nid = arg1.parse::<u32>().unwrap_or(0);
             let val = dom
                 .with_node(NodeId::new(nid), |n| match &n.data {
-                    NodeData::Doctype { public_id, .. } => Some(public_id.clone()),
+                    NodeData::Doctype(dt) => Some(dt.public_id.clone()),
                     _ => None,
                 })
                 .flatten()
@@ -12217,6 +12462,8 @@ pub fn build_extension() -> Extension {
         op_dom_create_element(),
         op_dom_create_text_node(),
         op_dom_set_text_if_empty(),
+        op_dom_set_text_content(),
+        op_dom_classlist_toggle(),
         op_dom_is_connected(),
         op_dom_append_child(),
         op_dom_remove_child(),
