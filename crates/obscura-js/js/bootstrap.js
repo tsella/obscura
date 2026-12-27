@@ -17580,6 +17580,7 @@ globalThis.DOMImplementation = DOMImplementation;
 globalThis.Node = Node;
 globalThis.Element = Element;
 globalThis.Document = Document;
+globalThis.HTMLDocument = Document;
 // CSSStyleDeclaration is the type of element.style and getComputedStyle(); it is
 // pre-declared non-enumerable in _preHideInternals, but unlike the other WebIDL
 // interfaces it had no value assignment, leaving `window.CSSStyleDeclaration`
@@ -22654,6 +22655,19 @@ globalThis.Worker = class Worker {
           return fetchImpl.call(this, input instanceof RequestImpl ? input : new URLImpl(input, workerUrl).href, init);
         } catch (error) { return Promise.reject(error); }
       },
+      importScripts(...urls) {
+        for (const raw of urls) {
+          const resolved = new URLImpl(String(raw), workerUrl).href;
+          let src = globalThis.__blobStore?.[resolved];
+          if (src === undefined) {
+            src = __obscuraCore.ops.op_fetch_worker_script_sync(resolved);
+          }
+          if (typeof src === 'string' && src.length > 0) {
+            const runner = new Function('scope', 'source', 'with (scope) { eval(source); }');
+            runner.call(scope, scope, src);
+          }
+        }
+      },
       console: globalThis.console,
       performance: globalThis.performance,
     };
@@ -22671,6 +22685,7 @@ globalThis.Worker = class Worker {
       }
     }, writable:true, configurable:true});
     _markNative(scope.fetch);
+    _markNative(scope.importScripts);
     _markNative(scope.Request);
     _markNative(scope.Request.prototype.clone);
     _markNative(scope.Worker);

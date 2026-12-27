@@ -1492,6 +1492,80 @@ async fn fetch_body_result(
     Ok(metadata.to_string())
 }
 
+/// Synchronous bounded script loader used exclusively by `WorkerGlobalScope.importScripts`.
+///
+/// Runs the proxied HTTP fetch on an isolated helper thread with its own
+/// single-thread Tokio runtime so calling it from a `current_thread` embedder
+/// never panics or deadlocks while enforcing the exact same SSRF, proxy, and
+/// tracker-blocking policies as `fetch()`.
+#[op2]
+#[string]
+fn op_fetch_worker_script_sync(
+    state: &mut OpState,
+    #[string] url: String,
+) -> Result<String, deno_error::JsErrorBox> {
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let parsed = url::Url::parse(&url)
+            .map_err(|e| deno_error::JsErrorBox::generic(format!("Invalid importScripts URL: {e}")))?;
+        let (http_client, allow_private_network, blocks_trackers) = {
+            let gs = state.borrow::<SharedState>().borrow();
+            let client = gs.http_client.clone();
+            let allow_priv = client.as_ref().is_some_and(|c| c.allow_private_network);
+            let block_tr = client.as_ref().is_some_and(|c| c.blocks_trackers());
+            (client, allow_priv, block_tr)
+        };
+        if blocks_trackers
+            && parsed
+                .host_str()
+                .is_some_and(obscura_net::is_tracker_blocked)
+        {
+            return Ok(String::new());
+        }
+        validate_fetch_url(&parsed, allow_private_network)
+            .map_err(|e| deno_error::JsErrorBox::generic(format!("importScripts blocked: {e}")))?;
+        let Some(client) = http_client else {
+            return Err(deno_error::JsErrorBox::generic(
+                "importScripts unavailable without HTTP client",
+            ));
+        };
+        let handle = std::thread::spawn(move || -> Result<String, String> {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .map_err(|e| format!("importScripts runtime init failed: {e}"))?;
+            rt.block_on(async move {
+                let resp = tokio::time::timeout(
+                    std::time::Duration::from_secs(8),
+                    client.fetch(&parsed),
+                )
+                .await
+                .map_err(|_| "importScripts timed out".to_string())?
+                .map_err(|e| format!("importScripts fetch failed: {e}"))?;
+                if resp.status >= 400 {
+                    return Err(format!("importScripts HTTP {}", resp.status));
+                }
+                if resp.body.len() > 2 * 1024 * 1024 {
+                    return Err("importScripts response exceeded 2 MiB limit".to_string());
+                }
+                Ok(resp.text())
+            })
+        });
+        match handle.join() {
+            Ok(Ok(src)) => Ok(src),
+            Ok(Err(err)) => Err(deno_error::JsErrorBox::generic(err)),
+            Err(_) => Err(deno_error::JsErrorBox::generic(
+                "importScripts worker thread panicked",
+            )),
+        }
+    }));
+    match result {
+        Ok(inner) => inner,
+        Err(_) => Err(deno_error::JsErrorBox::generic(
+            "op_fetch_worker_script_sync panicked",
+        )),
+    }
+}
+
 /// Cap on the append-only `fetched_urls` asset list. A page can otherwise loop
 /// `fetch()`/XHR and grow it without bound on the process heap (where V8's
 /// heap-limit guard never sees it). It only feeds the CLI's `--dump assets`
@@ -12047,6 +12121,7 @@ pub fn build_extension() -> Extension {
         op_fetch_cancel_handle(),
         op_abort_signal_state(),
         op_fetch_body(),
+        op_fetch_worker_script_sync(),
         op_get_cookies(),
         op_set_cookie(),
         op_storage_access(),
