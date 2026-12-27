@@ -126,6 +126,35 @@ impl PointerEventInput {
     }
 }
 
+/// Policy governing interception of `Content-Disposition: attachment` downloads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DownloadPolicy {
+    /// Maximum permitted download body size in bytes (enforced during streaming read).
+    pub max_bytes: usize,
+    /// When `true`, `Content-Disposition: attachment` responses are captured without
+    /// replacing the active document DOM or retiring render resources.
+    pub intercept_attachment: bool,
+}
+
+/// An intercepted `Content-Disposition: attachment` response captured in memory.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CapturedDownload {
+    pub url: String,
+    pub suggested_filename: Option<String>,
+    pub content_type: Option<String>,
+    pub bytes: Vec<u8>,
+}
+
+/// File descriptor passed to [`Page::set_input_files_in_frame`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InputFileSpec {
+    pub name: String,
+    #[serde(rename = "type")]
+    pub mime_type: String,
+    #[serde(rename = "b64")]
+    pub content_base64: String,
+}
+
 /// Outcome of [`Page::dispatch_pointer_event`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PointerDispatchResult {
@@ -1268,6 +1297,46 @@ impl Page {
         );
         self.evaluate(&script).as_bool().unwrap_or(false)
     }
+
+    /// Configures `Content-Disposition: attachment` download interception policy.
+    pub fn set_download_policy(&mut self, policy: Option<DownloadPolicy>) {
+        self.download_policy = policy;
+    }
+
+    /// Drains all intercepted downloads captured on this page.
+    pub fn take_captured_downloads(&mut self) -> Vec<CapturedDownload> {
+        std::mem::take(&mut self.captured_downloads)
+    }
+
+    /// Attaches one or more [`InputFileSpec`] entries to an `<input type="file">`
+    /// element (`node_id`) inside `frame_index` (`0` = top-level, `>= 1` = child
+    /// iframe) and dispatches trusted `input` + `change` events.
+    pub fn set_input_files_in_frame(
+        &mut self,
+        frame_index: u32,
+        node_id: u64,
+        files: &[InputFileSpec],
+    ) -> Result<(), String> {
+        let specs_json = serde_json::to_string(files)
+            .map_err(|_| "failed to encode input file specs".to_string())?;
+        let script = format!(
+            r#"(function() {{
+                var el = (typeof globalThis.__obscura_wrapNode === 'function')
+                    ? globalThis.__obscura_wrapNode({node_id})
+                    : null;
+                if (!el) return "ERR:element not found";
+                if (typeof globalThis.__obscura_setInputFiles !== 'function') return "ERR:setInputFiles unavailable";
+                var ok = globalThis.__obscura_setInputFiles(el, {specs_json}, false);
+                return ok ? "OK" : "ERR:target is not a file input";
+            }})()"#
+        );
+        let val = self.evaluate_in_frame_index(frame_index, &script)?;
+        match val.as_str() {
+            Some("OK") => Ok(()),
+            Some(err) if err.starts_with("ERR:") => Err(err[4..].to_string()),
+            _ => Err("set_input_files_in_frame_failed".to_string()),
+        }
+    }
 }
 
 /// Strict RFC 6454 `targetOrigin` check against a recipient page's live URL.
@@ -1448,5 +1517,27 @@ mod tests {
         ));
         assert!(!super::rfc6454_target_origin_matches("about:blank", "null"));
         assert!(!super::rfc6454_target_origin_matches("about:blank", "https://app.example"));
+    }
+
+    #[test]
+    fn content_disposition_parser_prefers_rfc5987_and_rejects_inline() {
+        assert_eq!(
+            obscura_net::parse_content_disposition_attachment(
+                r#"attachment; filename="../../evil.txt"; filename*=UTF-8''receipt%202026.pdf"#
+            ),
+            Some(Some("receipt 2026.pdf".to_string()))
+        );
+        assert_eq!(
+            obscura_net::parse_content_disposition_attachment(r#"attachment; filename="report.csv""#),
+            Some(Some("report.csv".to_string()))
+        );
+        assert_eq!(
+            obscura_net::parse_content_disposition_attachment("attachment"),
+            Some(None)
+        );
+        assert_eq!(
+            obscura_net::parse_content_disposition_attachment(r#"inline; filename="view.pdf""#),
+            None
+        );
     }
 }

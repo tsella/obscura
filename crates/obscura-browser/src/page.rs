@@ -379,6 +379,8 @@ pub struct Page {
     /// full load.
     navigation_commit_notifier: Option<Box<dyn FnOnce() + Send>>,
     pub(crate) opener_linked: bool,
+    pub(crate) download_policy: Option<crate::agent_hooks::DownloadPolicy>,
+    pub(crate) captured_downloads: Vec<crate::agent_hooks::CapturedDownload>,
     #[cfg(feature = "layout")]
     pub(crate) cached_agent_layout: std::cell::RefCell<Option<crate::agent_hooks::CachedAgentLayout>>,
     #[cfg(feature = "stealth")]
@@ -1535,6 +1537,8 @@ impl Page {
             callbacks: Arc::new(CallbackRegistry::new()),
             navigation_commit_notifier: None,
             opener_linked: false,
+            download_policy: None,
+            captured_downloads: Vec::new(),
             #[cfg(feature = "layout")]
             cached_agent_layout: std::cell::RefCell::new(None),
             #[cfg(feature = "stealth")]
@@ -2388,14 +2392,32 @@ impl Page {
         &self, url: &Url, method: &str, body: Option<Vec<u8>>,
         headers: Option<std::collections::HashMap<String, String>>, initiator: Option<&Url>,
     ) -> Result<Response, ObscuraNetError> {
+        let download_cap = self
+            .download_policy
+            .filter(|p| p.intercept_attachment)
+            .map(|p| p.max_bytes);
         #[cfg(feature = "stealth")]
         if let Some(client) = &self.stealth_client {
             return client.fetch_navigation_request_from_document(url, method, body, headers, initiator, Some(&self.callbacks)).await;
         }
-        self.http_client.fetch_navigation_request_from_document(url, method, body, headers, initiator, Some(&self.callbacks)).await
+        self.http_client
+            .fetch_navigation_request_with_download_cap(
+                url,
+                method,
+                body,
+                headers,
+                initiator,
+                Some(&self.callbacks),
+                download_cap,
+            )
+            .await
     }
 
     async fn do_fetch(&self, url: &Url) -> Result<Response, ObscuraNetError> {
+        let download_cap = self
+            .download_policy
+            .filter(|p| p.intercept_attachment)
+            .map(|p| p.max_bytes);
         #[cfg(feature = "stealth")]
         if let Some(ref stealth) = self.stealth_client {
             // Pass the page callbacks so CDP Network events and
@@ -2403,6 +2425,20 @@ impl Page {
             // navigations too, matching the non-stealth path below.
             return stealth
                 .fetch_with_callbacks(url, Some(&self.callbacks))
+                .await;
+        }
+        if download_cap.is_some() {
+            return self
+                .http_client
+                .fetch_navigation_request_with_download_cap(
+                    url,
+                    "GET",
+                    None,
+                    None,
+                    None,
+                    Some(&self.callbacks),
+                    download_cap,
+                )
                 .await;
         }
         self.http_client
@@ -4613,15 +4649,8 @@ impl Page {
         progress: &DocumentProgress,
     ) -> Result<(), PageError> {
         let url = Url::parse(url_str).map_err(|e| PageError::InvalidUrl(e.to_string()))?;
-        self.navigation_timing = NavigationTiming::default();
-
-        // The previous document's background loads end with the document.
-        self.retire_render_resources();
-        self.pending_load_deadline = None;
-        self.lifecycle = LifecycleState::Loading;
-        let page_id = self.id.as_str();
-        self.network_events.retain(|event| event.intercepted && event.resource_type == "Document"
-            && event.request_id.strip_prefix(page_id).is_some_and(|suffix| suffix.starts_with('.')));
+        let prev_lifecycle = self.lifecycle;
+        let download_policy = self.download_policy.filter(|p| p.intercept_attachment);
 
         if self.context.obey_robots {
             if url.scheme() == "http" || url.scheme() == "https" {
@@ -4659,6 +4688,13 @@ impl Page {
         }
 
         if url.scheme() == "about" {
+            self.navigation_timing = NavigationTiming::default();
+            self.retire_render_resources();
+            self.pending_load_deadline = None;
+            self.lifecycle = LifecycleState::Loading;
+            let page_id = self.id.as_str();
+            self.network_events.retain(|event| event.intercepted && event.resource_type == "Document"
+                && event.request_id.strip_prefix(page_id).is_some_and(|suffix| suffix.starts_with('.')));
             self.navigate_blank();
             self.referrer = referrer.to_string();
             self.init_js();
@@ -4681,7 +4717,8 @@ impl Page {
             return Ok(());
         }
 
-        self.navigation_timing.record("fetchStart");
+        let mut nav_timing = NavigationTiming::default();
+        nav_timing.record("fetchStart");
         let response = progress.scope(async {
             let intercepted = self.intercept_navigation(&url, method, body, content_type, initiator).await.map_err(|error| {
                 self.lifecycle = LifecycleState::Failed; error
@@ -4724,13 +4761,59 @@ impl Page {
             }
             .map(|response| (response, was_intercepted))
             .map_err(|e| {
+                if let ObscuraNetError::ResponseTooLarge { limit, .. } = &e {
+                    if download_policy.is_some_and(|p| *limit <= p.max_bytes) {
+                        self.lifecycle = prev_lifecycle;
+                        return PageError::DownloadLimitExceeded(*limit);
+                    }
+                }
                 self.lifecycle = LifecycleState::Failed;
                 self.navigation_blocked = matches!(&e, ObscuraNetError::Blocked(_));
                 PageError::NetworkError(e.to_string())
             })
         }).await;
         let (response, was_intercepted) = response?;
+
+        // Intercept `Content-Disposition: attachment` downloads BEFORE retiring
+        // render resources or mutating the active document DOM/URL.
+        if let Some(policy) = download_policy {
+            let attachment = response
+                .headers
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case("content-disposition"))
+                .and_then(|(_, v)| obscura_net::parse_content_disposition_attachment(v));
+            if let Some(suggested_filename) = attachment {
+                if response.body.len() > policy.max_bytes {
+                    self.lifecycle = prev_lifecycle;
+                    return Err(PageError::DownloadLimitExceeded(policy.max_bytes));
+                }
+                let download_url = if was_intercepted && response.redirected_from.is_empty() {
+                    url.to_string()
+                } else {
+                    response.url.to_string()
+                };
+                self.captured_downloads
+                    .push(crate::agent_hooks::CapturedDownload {
+                        url: download_url,
+                        suggested_filename,
+                        content_type: response.content_type().map(str::to_string),
+                        bytes: response.body,
+                    });
+                self.lifecycle = prev_lifecycle;
+                return Ok(());
+            }
+        }
+
+        // Confirmed document commit: now retire the previous document's render
+        // resources and update navigation state.
+        self.navigation_timing = nav_timing;
         self.navigation_timing.record("responseEnd");
+        self.retire_render_resources();
+        self.pending_load_deadline = None;
+        self.lifecycle = LifecycleState::Loading;
+        let page_id = self.id.as_str();
+        self.network_events.retain(|event| event.intercepted && event.resource_type == "Document"
+            && event.request_id.strip_prefix(page_id).is_some_and(|suffix| suffix.starts_with('.')));
 
         // Keep transport bytes for streams; DevTools decoding happens on read.
         let request_id = self.record_network_event_inner(
@@ -8287,8 +8370,12 @@ mod tests {
         let error = page.navigate(denied).await.unwrap_err();
         match error {
             PageError::NetworkError(_) => {},
-            PageError::InvalidUrl(_) | PageError::ParseError(_) |
-            PageError::TooManyClientNavigations(_) => panic!("policy refusals keep the existing network error variant"),
+            PageError::InvalidUrl(_)
+            | PageError::ParseError(_)
+            | PageError::DownloadLimitExceeded(_)
+            | PageError::TooManyClientNavigations(_) => {
+                panic!("policy refusals keep the existing network error variant")
+            }
         }
         assert!(page.navigation_was_blocked());
         page.navigate("data:text/html,<title>permitted</title>").await.unwrap();
@@ -14808,6 +14895,11 @@ pub enum PageError {
     /// obscura-net, and report `ObscuraNetError::TooManyRedirects`.
     #[error("Too many client-initiated navigations, the chain reached its limit of {0} documents")]
     TooManyClientNavigations(usize),
+
+    /// An intercepted `Content-Disposition: attachment` download exceeded the
+    /// configured [`crate::DownloadPolicy::max_bytes`] ceiling.
+    #[error("Download exceeded {0} byte limit")]
+    DownloadLimitExceeded(usize),
 }
 
 impl From<ObscuraNetError> for PageError {

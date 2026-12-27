@@ -10,7 +10,8 @@ pub mod pdf;
 pub mod profiles;
 
 pub use agent_hooks::{
-    DomBoundingBox, DomRefInfo, PointerDispatchResult, PointerEventInput, PointerEventKind,
+    CapturedDownload, DomBoundingBox, DomRefInfo, DownloadPolicy, InputFileSpec,
+    PointerDispatchResult, PointerEventInput, PointerEventKind,
 };
 pub use context::BrowserContext;
 pub use lifecycle::{LifecycleState, WaitUntil};
