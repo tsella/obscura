@@ -1,4 +1,5 @@
 pub mod accessibility;
+pub mod agent_hooks;
 pub mod context;
 mod fork_virtual_url;
 mod idle_deadline;
@@ -8,6 +9,9 @@ pub mod page;
 pub mod pdf;
 pub mod profiles;
 
+pub use agent_hooks::{
+    DomBoundingBox, DomRefInfo, PointerDispatchResult, PointerEventInput, PointerEventKind,
+};
 pub use context::BrowserContext;
 pub use lifecycle::{LifecycleState, WaitUntil};
 pub use obscura_js::HTML_TO_MARKDOWN_JS;

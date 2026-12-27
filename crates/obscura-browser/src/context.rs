@@ -43,6 +43,9 @@ pub struct BrowserContext {
     /// models: file:// is a local file-system read, while private-network is
     /// the broader SSRF gate from issue #4.
     pub allow_private_network: bool,
+    /// Allows routing traffic through a configured loopback proxy (`127.0.0.1` /
+    /// `::1` / `localhost`) without weakening target SSRF validation.
+    pub allow_loopback_proxy: bool,
 }
 
 /// One origin's persisted `localStorage`. The origin is inside the file, so the
@@ -160,6 +163,26 @@ impl BrowserContext {
         storage_dir: Option<PathBuf>,
         allow_private_network: bool,
     ) -> Self {
+        Self::_new_inner_with_loopback_proxy(
+            id,
+            proxy_url,
+            stealth,
+            user_agent,
+            storage_dir,
+            allow_private_network,
+            false,
+        )
+    }
+
+    fn _new_inner_with_loopback_proxy(
+        id: String,
+        proxy_url: Option<String>,
+        stealth: bool,
+        user_agent: Option<String>,
+        storage_dir: Option<PathBuf>,
+        allow_private_network: bool,
+        allow_loopback_proxy: bool,
+    ) -> Self {
         let cookie_jar = Arc::new(CookieJar::new());
 
         // Restore cookies from disk if storage_dir is configured
@@ -182,7 +205,8 @@ impl BrowserContext {
             cookie_jar.clone(),
             proxy_url.as_deref(),
             allow_private_network,
-        );
+        )
+        .with_allow_loopback_proxy(allow_loopback_proxy);
         #[cfg(feature = "layout")]
         if proxy_url.is_some() {
             obscura_render::set_direct_network_disabled(true);
@@ -229,7 +253,28 @@ impl BrowserContext {
             allow_file_access: false,
             storage_dir,
             allow_private_network,
+            allow_loopback_proxy,
         }
+    }
+
+    /// Creates a memory-only context (no plaintext disk storage) with explicit
+    /// proxy, private-network, and loopback-proxy controls.
+    pub fn with_proxy_options(
+        id: String,
+        proxy_url: Option<String>,
+        stealth: bool,
+        allow_private_network: bool,
+        allow_loopback_proxy: bool,
+    ) -> Self {
+        Self::_new_inner_with_loopback_proxy(
+            id,
+            proxy_url,
+            stealth,
+            None,
+            None,
+            allow_private_network,
+            allow_loopback_proxy,
+        )
     }
 
     /// Sets the file:// opt-in on the context and on its http client, whose
@@ -280,7 +325,8 @@ impl BrowserContext {
             cookie_jar.clone(),
             self.proxy_url.as_deref(),
             self.allow_private_network,
-        );
+        )
+        .with_allow_loopback_proxy(self.allow_loopback_proxy);
         if self.stealth {
             client.block_trackers = true;
         }
@@ -316,6 +362,7 @@ impl BrowserContext {
             allow_file_access: self.allow_file_access,
             storage_dir: persistent.then(|| self.storage_dir.clone()).flatten(),
             allow_private_network: self.allow_private_network,
+            allow_loopback_proxy: self.allow_loopback_proxy,
         }
     }
 

@@ -2159,6 +2159,15 @@ impl ObscuraJsRuntime {
         }
         #[cfg(feature = "render")]
         self.state.borrow_mut().set_viewport(width, height);
+        #[cfg(all(feature = "layout", not(feature = "render")))]
+        {
+            let mut st = self.state.borrow_mut();
+            let vp = (width as f32, height as f32);
+            if st.layout_viewport != vp {
+                st.layout_viewport = vp;
+                st.cached_layout = None;
+            }
+        }
         let _ = self.execute_runtime_script(
             "<set-viewport>",
             format!(
@@ -4577,6 +4586,24 @@ impl ObscuraJsRuntime {
     /// screenshot or DOM dump.
     pub fn activity_generation(&self) -> u64 {
         self.state.borrow().activity_generation
+    }
+
+    /// Returns the number of page-scoped JS network requests currently in flight.
+    pub fn in_flight_count(&self) -> usize {
+        self.state
+            .borrow()
+            .page_in_flight
+            .load(std::sync::atomic::Ordering::Relaxed) as usize
+    }
+
+    /// Pumps the V8 event loop for at most `timeout_ms` milliseconds so pending
+    /// promises, microtasks, and timers settle without hanging indefinitely.
+    pub async fn pump_event_loop_bounded(&mut self, timeout_ms: u64) {
+        let _ = tokio::time::timeout(
+            std::time::Duration::from_millis(timeout_ms.max(1)),
+            self.run_event_loop(),
+        )
+        .await;
     }
 
     fn has_pending_network_requests(&self) -> bool {
