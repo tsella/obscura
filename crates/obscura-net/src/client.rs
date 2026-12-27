@@ -1243,6 +1243,7 @@ pub struct ObscuraHttpClient {
     pub user_agent: RwLock<String>,
     pub accept_language: RwLock<String>,
     pub client_hints_policy: RwLock<ClientHintsPolicy>,
+    accepted_client_hints: RwLock<HashMap<String, Vec<String>>>,
     pub extra_headers: RwLock<HashMap<String, String>>,
     pub interceptor: RwLock<Option<Box<dyn RequestInterceptor + Send + Sync>>>,
     pub timeout: Duration,
@@ -1543,6 +1544,7 @@ impl ObscuraHttpClient {
             ),
             accept_language: RwLock::new("en-US,en;q=0.9".to_string()),
             client_hints_policy: RwLock::new(ClientHintsPolicy::Auto),
+            accepted_client_hints: RwLock::new(HashMap::new()),
             extra_headers: RwLock::new(HashMap::new()),
             interceptor: RwLock::new(None),
             in_flight: Arc::new(std::sync::atomic::AtomicU32::new(0)),
@@ -2057,6 +2059,12 @@ impl ObscuraHttpClient {
                     HeaderValue::from_str(&sec_ch_ua_platform)
                         .unwrap_or_else(|_| HeaderValue::from_static("\"Windows\"")),
                 );
+                for (name, val) in self
+                    .high_entropy_client_hint_headers(&current_url, &ua, &sec_ch_ua, &sec_ch_ua_platform)
+                    .await
+                {
+                    headers.insert(name, val);
+                }
             }
             if request.mode == RequestMode::Navigate {
                 headers.insert(HeaderName::from_static("upgrade-insecure-requests"), HeaderValue::from_static("1"));
@@ -2195,6 +2203,8 @@ impl ObscuraHttpClient {
                 }
             }
 
+            self.record_accept_ch(&current_url, resp.headers()).await;
+
             let mut response_headers: HashMap<String, String> = HashMap::new();
             for (k, v) in resp.headers().iter() {
                 merge_response_header(
@@ -2300,6 +2310,150 @@ impl ObscuraHttpClient {
                 Some((ch_ua, ch_plat, ch_mob.to_string()))
             }
         }
+    }
+
+    async fn record_accept_ch(&self, url: &Url, resp_headers: &reqwest::header::HeaderMap) {
+        let trustworthy = url.scheme() == "https"
+            || matches!(
+                url.host_str(),
+                Some("127.0.0.1" | "localhost" | "::1" | "[::1]")
+            );
+        if !trustworthy {
+            return;
+        }
+        let mut requested: Vec<String> = Vec::new();
+        for header_name in ["accept-ch", "critical-ch"] {
+            for val in resp_headers.get_all(header_name) {
+                if let Ok(raw) = val.to_str() {
+                    for token in raw.split(',') {
+                        let norm = token.trim().to_ascii_lowercase();
+                        if !norm.is_empty() && !requested.contains(&norm) {
+                            requested.push(norm);
+                        }
+                    }
+                }
+            }
+        }
+        if requested.is_empty() {
+            return;
+        }
+        let origin = url.origin().ascii_serialization();
+        let mut map = self.accepted_client_hints.write().await;
+        if map.len() >= 256 && !map.contains_key(&origin) {
+            if let Some(first_key) = map.keys().next().cloned() {
+                map.remove(&first_key);
+            }
+        }
+        let entry = map.entry(origin).or_default();
+        for hint in requested {
+            if !entry.contains(&hint) && entry.len() < 16 {
+                entry.push(hint);
+            }
+        }
+    }
+
+    async fn high_entropy_client_hint_headers(
+        &self,
+        url: &Url,
+        ua: &str,
+        sec_ch_ua: &str,
+        sec_ch_ua_platform: &str,
+    ) -> Vec<(HeaderName, HeaderValue)> {
+        let origin = url.origin().ascii_serialization();
+        let requested = {
+            let map = self.accepted_client_hints.read().await;
+            match map.get(&origin) {
+                Some(list) if !list.is_empty() => list.clone(),
+                _ => return Vec::new(),
+            }
+        };
+        let plat_clean = sec_ch_ua_platform.trim().trim_matches('"');
+        let (plat_ver, arch) = if plat_clean.eq_ignore_ascii_case("macOS") {
+            ("\"15.3.0\"", "\"arm\"")
+        } else if plat_clean.eq_ignore_ascii_case("Linux") {
+            ("\"6.8.0\"", "\"x86\"")
+        } else {
+            ("\"15.0.0\"", "\"x86\"")
+        };
+        let full_ver = ua
+            .split_whitespace()
+            .find_map(|tok| {
+                let (name, ver) = tok.split_once('/')?;
+                if name.eq_ignore_ascii_case("chrome")
+                    || name.eq_ignore_ascii_case("chromium")
+                    || name.eq_ignore_ascii_case("headlesschrome")
+                {
+                    Some(ver.to_string())
+                } else {
+                    None
+                }
+            })
+            .unwrap_or_else(|| "145.0.0.0".to_string());
+        let full_list: String = sec_ch_ua
+            .split(',')
+            .filter_map(|part| {
+                let (brand, ver) = part.split_once(";v=")?;
+                let b = brand.trim().trim_matches('"');
+                let v = ver.trim().trim_matches('"');
+                let expanded = if v.contains('.') {
+                    v.to_string()
+                } else if b.contains("Brand") {
+                    format!("{v}.0.0.0")
+                } else {
+                    full_ver.clone()
+                };
+                Some(format!("\"{b}\";v=\"{expanded}\""))
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+
+        let mut out = Vec::new();
+        for hint in requested {
+            match hint.as_str() {
+                "sec-ch-ua-platform-version" => {
+                    out.push((
+                        HeaderName::from_static("sec-ch-ua-platform-version"),
+                        HeaderValue::from_static(plat_ver),
+                    ));
+                }
+                "sec-ch-ua-model" => {
+                    out.push((
+                        HeaderName::from_static("sec-ch-ua-model"),
+                        HeaderValue::from_static("\"\""),
+                    ));
+                }
+                "sec-ch-ua-arch" => {
+                    out.push((
+                        HeaderName::from_static("sec-ch-ua-arch"),
+                        HeaderValue::from_static(arch),
+                    ));
+                }
+                "sec-ch-ua-bitness" => {
+                    out.push((
+                        HeaderName::from_static("sec-ch-ua-bitness"),
+                        HeaderValue::from_static("\"64\""),
+                    ));
+                }
+                "sec-ch-ua-wow64" => {
+                    out.push((
+                        HeaderName::from_static("sec-ch-ua-wow64"),
+                        HeaderValue::from_static("?0"),
+                    ));
+                }
+                "sec-ch-ua-full-version" => {
+                    if let Ok(val) = HeaderValue::from_str(&format!("\"{full_ver}\"")) {
+                        out.push((HeaderName::from_static("sec-ch-ua-full-version"), val));
+                    }
+                }
+                "sec-ch-ua-full-version-list" => {
+                    if let Ok(val) = HeaderValue::from_str(&full_list) {
+                        out.push((HeaderName::from_static("sec-ch-ua-full-version-list"), val));
+                    }
+                }
+                _ => {}
+            }
+        }
+        out
     }
 
     pub async fn set_extra_headers(&self, headers: HashMap<String, String>) {
@@ -4405,5 +4559,30 @@ mod proxy_validation_tests {
         assert!(custom.0.contains("159"));
         assert_eq!(custom.1, "\"macOS\"");
         assert_eq!(custom.2, "?0");
+    }
+
+    #[tokio::test]
+    async fn accept_ch_records_origin_hints_and_emits_high_entropy_headers() {
+        let client = ObscuraHttpClient::new();
+        let url = Url::parse("https://deep.link.example/hop").unwrap();
+        let mut resp_headers = reqwest::header::HeaderMap::new();
+        resp_headers.insert(
+            HeaderName::from_static("accept-ch"),
+            HeaderValue::from_static("Sec-CH-UA-Platform-Version, Sec-CH-UA-Model"),
+        );
+        client.record_accept_ch(&url, &resp_headers).await;
+
+        let ua = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/145.0.0.0 Safari/537.36";
+        let headers = client
+            .high_entropy_client_hint_headers(
+                &url,
+                ua,
+                "\"Not:A-Brand\";v=\"99\", \"Chromium\";v=\"145\"",
+                "\"macOS\"",
+            )
+            .await;
+        assert_eq!(headers.len(), 2);
+        assert!(headers.iter().any(|(k, v)| k == "sec-ch-ua-platform-version" && v == "\"15.3.0\""));
+        assert!(headers.iter().any(|(k, v)| k == "sec-ch-ua-model" && v == "\"\""));
     }
 }
