@@ -1,11 +1,89 @@
 mod simple_fragment;
 
 use html5ever::{LocalName, Namespace, Prefix, QualName};
+use precomputed_hash::PrecomputedHash;
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::fmt;
+use std::hash::{BuildHasherDefault, Hasher};
 use std::sync::{Arc, Weak};
 use std::sync::atomic::{AtomicU64, Ordering};
+
+/// Fast non-cryptographic hasher (FxHash) for internal DOM tables (`NodeId`,
+/// `LocalName`, and element IDs) that are not exposed as untrusted hash-DoS
+/// attack surfaces.
+#[derive(Default)]
+pub(crate) struct FxHasher {
+    hash: usize,
+}
+
+const FX_K: usize = 0x517cc1b727220a95;
+
+impl FxHasher {
+    #[inline]
+    fn add_word(&mut self, word: usize) {
+        self.hash = (self.hash.rotate_left(5) ^ word).wrapping_mul(FX_K);
+    }
+}
+
+impl Hasher for FxHasher {
+    #[inline]
+    fn write(&mut self, mut bytes: &[u8]) {
+        while bytes.len() >= 8 {
+            let chunk = u64::from_ne_bytes([
+                bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
+            ]);
+            self.add_word(chunk as usize);
+            bytes = &bytes[8..];
+        }
+        if bytes.len() >= 4 {
+            let chunk = u32::from_ne_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+            self.add_word(chunk as usize);
+            bytes = &bytes[4..];
+        }
+        if bytes.len() >= 2 {
+            let chunk = u16::from_ne_bytes([bytes[0], bytes[1]]);
+            self.add_word(chunk as usize);
+            bytes = &bytes[2..];
+        }
+        if let Some(&b) = bytes.first() {
+            self.add_word(b as usize);
+        }
+    }
+
+    #[inline]
+    fn write_u8(&mut self, i: u8) {
+        self.add_word(i as usize);
+    }
+
+    #[inline]
+    fn write_u16(&mut self, i: u16) {
+        self.add_word(i as usize);
+    }
+
+    #[inline]
+    fn write_u32(&mut self, i: u32) {
+        self.add_word(i as usize);
+    }
+
+    #[inline]
+    fn write_u64(&mut self, i: u64) {
+        self.add_word(i as usize);
+    }
+
+    #[inline]
+    fn write_usize(&mut self, i: usize) {
+        self.add_word(i);
+    }
+
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.hash as u64
+    }
+}
+
+pub(crate) type FxHashMap<K, V> = HashMap<K, V, BuildHasherDefault<FxHasher>>;
+pub(crate) type FxHashSet<K> = HashSet<K, BuildHasherDefault<FxHasher>>;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct NodeId(pub(crate) u32);
@@ -185,6 +263,19 @@ impl Node {
         })
     }
 
+    /// Fast attribute lookup by interned `LocalName` for unprefixed attributes
+    /// (atom equality instead of string comparison).
+    #[inline]
+    pub(crate) fn get_local_attr(&self, local: &LocalName) -> Option<&str> {
+        self.attrs()?.iter().find_map(|a| {
+            if a.name.prefix.is_none() && a.name.local == *local {
+                Some(a.value.as_str())
+            } else {
+                None
+            }
+        })
+    }
+
     pub fn set_attribute(&mut self, name: &str, value: String) {
         if let NodeData::Element { attrs, .. } = &mut self.data {
             // Match by qualified name, consistent with get_attribute and the
@@ -282,8 +373,9 @@ pub struct DomTree {
     inner: RefCell<DomTreeInner>,
     mutation_generation: Cell<u64>,
     last_named_slot: Cell<Option<(u64, NodeId, NodeId)>>,
-    form_id_cache: RefCell<HashMap<NodeId, HashMap<String, NodeId>>>,
-    form_controls_cache: RefCell<HashMap<NodeId, Vec<NodeId>>>,
+    form_cache_active: Cell<bool>,
+    form_id_cache: RefCell<FxHashMap<NodeId, FxHashMap<String, NodeId>>>,
+    form_controls_cache: RefCell<FxHashMap<NodeId, Vec<NodeId>>>,
     form_cache_generation: Arc<AtomicU64>,
     form_cache_observers: RefCell<Vec<Weak<dyn Fn(u64) + Send + Sync>>>,
     // Only the last parser parent/child pair is cached; external tree changes
@@ -335,24 +427,25 @@ pub(crate) struct DomTreeInner {
     pub(crate) free_list: Vec<u32>,
     node_generations: Option<Box<NodeAllocationGenerations>>,
     pub(crate) document: NodeId,
-    pub(crate) id_index: HashMap<String, NodeId>,
-    /// Every element local name this arena has ever allocated. It only grows,
-    /// so a name missing here cannot be in the tree: selector queries use it
-    /// to skip scanning for a tag the document never contained.
-    element_names: HashSet<LocalName>,
-    form_controls: HashMap<NodeId, FormControlState>,
+    pub(crate) id_index: FxHashMap<String, NodeId>,
+    /// Precomputed hash of every element local name this arena has ever
+    /// allocated. It only grows, so a hash missing here guarantees the element
+    /// was never in the tree: selector queries use it to skip scanning for a
+    /// tag the document never contained.
+    pub(crate) element_name_hashes: FxHashSet<u32>,
+    pub(crate) form_controls: FxHashMap<NodeId, FormControlState>,
     // Only parser-associated controls outside their form subtree need records.
-    parser_form_owners: HashMap<NodeId, NodeId>,
+    parser_form_owners: FxHashMap<NodeId, NodeId>,
     external_stylesheets: HashMap<NodeId, ExternalStylesheet>,
-    external_font_owners: HashSet<NodeId>,
+    external_font_owners: FxHashSet<NodeId>,
     external_stylesheet_generation: u64,
-    hovered: Option<NodeId>,
-    focused: Option<NodeId>,
+    pub(crate) hovered: Option<NodeId>,
+    pub(crate) focused: Option<NodeId>,
     /// Shadow roots are arena nodes with their own child list. They are kept
     /// outside the ordinary parent links so light-tree traversal never crosses
     /// into a shadow tree by accident.
-    shadow_roots: HashMap<NodeId, ShadowRoot>,
-    shadow_roots_by_host: HashMap<NodeId, NodeId>,
+    pub(crate) shadow_roots: FxHashMap<NodeId, ShadowRoot>,
+    pub(crate) shadow_roots_by_host: FxHashMap<NodeId, NodeId>,
     /// Full-document HTML parsing enables declarative shadow roots. Fragment
     /// parsing (including innerHTML) deliberately leaves this false.
     pub(crate) allow_declarative_shadow_roots: bool,
@@ -363,6 +456,11 @@ pub(crate) struct DomTreeInner {
 
 impl DomTree {
     pub fn new() -> Self {
+        Self::with_capacity(1)
+    }
+
+    /// Allocate a `DomTree` with pre-sized node arena capacity.
+    pub fn with_capacity(node_capacity: usize) -> Self {
         let doc_node = Node {
             id: NodeId(0),
             connected: true,
@@ -373,31 +471,38 @@ impl DomTree {
             next_sibling: None,
             data: NodeData::Document,
         };
+        let mut nodes = Vec::with_capacity(node_capacity.max(1));
+        nodes.push(Some(doc_node));
         DomTree {
             parsed_fragments: RefCell::new(Vec::new()),
             parser_depth_cache: Cell::new(None),
             mutation_generation: Cell::new(0),
             last_named_slot: Cell::new(None),
-            form_id_cache: RefCell::new(HashMap::new()),
-            form_controls_cache: RefCell::new(HashMap::new()),
+            form_cache_active: Cell::new(false),
+            form_id_cache: RefCell::new(FxHashMap::default()),
+            form_controls_cache: RefCell::new(FxHashMap::default()),
             form_cache_generation: Arc::new(AtomicU64::new(0)),
             form_cache_observers: RefCell::new(Vec::new()),
             inner: RefCell::new(DomTreeInner {
-                nodes: vec![Some(doc_node)],
+                nodes,
                 free_list: Vec::new(),
                 node_generations: None,
                 document: NodeId(0),
-                id_index: HashMap::new(),
-                element_names: HashSet::new(),
-                form_controls: HashMap::new(),
-                parser_form_owners: HashMap::new(),
+                id_index: FxHashMap::default(),
+                element_name_hashes: if node_capacity > 1 {
+                    FxHashSet::with_capacity_and_hasher(32, BuildHasherDefault::default())
+                } else {
+                    FxHashSet::default()
+                },
+                form_controls: FxHashMap::default(),
+                parser_form_owners: FxHashMap::default(),
                 external_stylesheets: HashMap::new(),
-                external_font_owners: HashSet::new(),
+                external_font_owners: FxHashSet::default(),
                 external_stylesheet_generation: 0,
                 hovered: None,
                 focused: None,
-                shadow_roots: HashMap::new(),
-                shadow_roots_by_host: HashMap::new(),
+                shadow_roots: FxHashMap::default(),
+                shadow_roots_by_host: FxHashMap::default(),
                 allow_declarative_shadow_roots: false,
                 quirks: false,
             }),
@@ -1035,11 +1140,14 @@ impl DomTree {
     /// Whether an element with this local name was ever allocated in this
     /// tree. `false` is exact; `true` may refer to a detached or freed node.
     pub fn may_contain_element_named(&self, local: &LocalName) -> bool {
-        self.inner.borrow().element_names.contains(local)
+        self.inner
+            .borrow()
+            .element_name_hashes
+            .contains(&local.precomputed_hash())
     }
 
     pub fn new_node(&self, data: NodeData) -> NodeId {
-        self.new_node_inner(&mut self.inner.borrow_mut(), data)
+        self.new_node_inner(&mut self.borrow_inner_mut(), data)
     }
 
     #[inline]
@@ -1053,24 +1161,24 @@ impl DomTree {
             generations.reused.insert(NodeId(slot), generation);
             NodeId(slot)
         } else {
-            let idx = inner.nodes.len() as u32;
-            inner.nodes.push(None);
-            NodeId(idx)
+            NodeId(inner.nodes.len() as u32)
         };
 
         if let NodeData::Element { ref name, ref attrs, .. } = data {
-            if !inner.element_names.contains(&name.local) {
-                inner.element_names.insert(name.local.clone());
-            }
-            if let Some(id_attr) = attrs.iter().find(|a| a.name.local.as_ref() == "id") {
-                // Keep the FIRST element created with a given id. Parse order is
-                // document order, so getElementById / querySelector('#id') return
-                // the first-in-tree-order element on duplicate ids, per spec.
-                inner.id_index.entry(id_attr.value.clone()).or_insert(id);
+            inner.element_name_hashes.insert(name.local.precomputed_hash());
+            if !attrs.is_empty() {
+                if let Some(id_attr) = attrs.iter().find(|a| a.name.local == local_name!("id")) {
+                    // Keep the FIRST element created with a given id. Parse order is
+                    // document order, so getElementById / querySelector('#id') return
+                    // the first-in-tree-order element on duplicate ids, per spec.
+                    if !inner.id_index.contains_key(&id_attr.value) {
+                        inner.id_index.insert(id_attr.value.clone(), id);
+                    }
+                }
             }
         }
 
-        inner.nodes[id.index()] = Some(Node {
+        let node = Node {
             id,
             connected: false,
             parent: None,
@@ -1079,7 +1187,12 @@ impl DomTree {
             prev_sibling: None,
             next_sibling: None,
             data,
-        });
+        };
+        if reused_slot.is_some() {
+            inner.nodes[id.index()] = Some(node);
+        } else {
+            inner.nodes.push(Some(node));
+        }
         id
     }
 
@@ -1184,8 +1297,10 @@ impl DomTree {
         self.parser_depth_cache.set(None);
         let form_cache_active = self.form_cache_active();
         let mut inner = self.borrow_inner_mut();
-        if inner.nodes.get(id.index()).and_then(Option::as_ref)
-            .is_some_and(|node| matches!(node.data, NodeData::Text { .. })) {
+        if !inner.external_stylesheets.is_empty()
+            && inner.nodes.get(id.index()).and_then(Option::as_ref)
+                .is_some_and(|node| matches!(node.data, NodeData::Text { .. }))
+        {
             Self::invalidate_cssom_source(&mut inner, id);
         }
         let old_key = if form_cache_active {
@@ -1287,59 +1402,112 @@ impl DomTree {
     }
 
     pub fn append_child(&self, parent_id: NodeId, child_id: NodeId) {
+        let _ = self.append_child_checked(parent_id, child_id);
+    }
+
+    /// Attach `child_id` as the last child of `parent_id`, returning `true` if
+    /// attachment succeeded (preserving all reparenting cycle and shadow-root
+    /// invariants in a single arena borrow).
+    pub(crate) fn append_child_checked(&self, parent_id: NodeId, child_id: NodeId) -> bool {
         self.parser_depth_cache.set(None);
+        if parent_id == child_id {
+            return false;
+        }
+        let mut inner = self.inner.borrow_mut();
+        self.append_child_with_inner(&mut inner, parent_id, child_id)
+    }
+
+    pub(crate) fn append_child_with_inner(
+        &self,
+        inner: &mut DomTreeInner,
+        parent_id: NodeId,
+        child_id: NodeId,
+    ) -> bool {
         // Per DOM spec, appending a node to itself is a HierarchyRequestError;
         // here we treat it as a no-op rather than panic. Without this the
         // sibling-pointer fixup below sets the node's prev_sibling to itself
         // and every later child-walk loops forever (same failure mode that
         // insert_before's self-cycle guard was added to prevent).
         if parent_id == child_id {
-            return;
+            return false;
         }
         // A ShadowRoot is never itself an ordinary child, and moving a host
         // below its own root would create a cycle even though the root's parent
         // pointer is null. Follow both ordinary parents and root-to-host edges.
-        let (parent_connected, child_connected, unparented) = {
-            let inner = self.inner.borrow();
-            let Some(Some(parent)) = inner.nodes.get(parent_id.index()) else { return };
-            let Some(Some(child)) = inner.nodes.get(child_id.index()) else { return };
-            // Shadow-including connectivity is uniform along every ancestor
-            // chain. A disconnected child cannot contain a connected parent.
-            if inner.shadow_roots.contains_key(&child_id)
-                || ((!parent.connected || child.connected)
-                    && Self::would_create_host_including_cycle(&inner, parent_id, child_id))
-            {
-                return;
-            }
-            (parent.connected, child.connected, child.is_detached_root())
+        let Some((parent_connected, old_last)) = inner
+            .nodes
+            .get(parent_id.index())
+            .and_then(Option::as_ref)
+            .map(|parent| (parent.connected, parent.last_child))
+        else {
+            return false;
         };
-        if unparented {
-            // Preserve form and stylesheet invalidation even for a subtree
-            // that has no old sibling or parent links to remove.
-            self.invalidate_form_caches();
+        let Some((child_parent, child_prev, child_next, child_has_children, child_connected)) = inner
+            .nodes
+            .get(child_id.index())
+            .and_then(Option::as_ref)
+            .map(|child| {
+                (
+                    child.parent,
+                    child.prev_sibling,
+                    child.next_sibling,
+                    child.first_child.is_some(),
+                    child.connected,
+                )
+            })
+        else {
+            return false;
+        };
+        let has_shadows = !inner.shadow_roots.is_empty();
+        if has_shadows && inner.shadow_roots.contains_key(&child_id) {
+            return false;
+        }
+        // A leaf which is not a shadow host cannot be an inclusive ancestor of
+        // the destination parent. Detached framework tree construction appends
+        // thousands of freshly-created leaves; doing a complete parent walk for
+        // each one makes a deep chain O(n²). Non-leaves and shadow hosts retain
+        // the full host-including cycle check, where reparenting really can
+        // create a cycle.
+        let child_can_be_ancestor =
+            child_has_children || (has_shadows && inner.shadow_roots_by_host.contains_key(&child_id));
+        if child_can_be_ancestor
+            && Self::would_create_host_including_cycle(inner, parent_id, child_id)
+        {
+            return false;
+        }
+
+        self.mutation_generation
+            .set(self.mutation_generation.get().wrapping_add(1));
+        self.invalidate_form_caches();
+
+        let needs_detach = child_id != inner.document
+            && (child_parent.is_some()
+                || child_prev.is_some()
+                || child_next.is_some()
+                || (child_connected && !parent_connected));
+        let old_last = if needs_detach {
+            Self::detach_inner(inner, child_id, child_connected && !parent_connected);
+            inner
+                .nodes
+                .get(parent_id.index())
+                .and_then(Option::as_ref)
+                .and_then(|parent| parent.last_child)
         } else {
-            self.detach_for_reparent(child_id, child_connected && !parent_connected);
+            old_last
+        };
+
+        if !inner.external_stylesheets.is_empty() {
+            Self::invalidate_cssom_source(inner, parent_id);
         }
 
-        let mut inner = self.borrow_inner_mut();
-        if unparented { Self::invalidate_cssom_source(&mut inner, child_id); }
-        Self::link_last_child(&mut inner, parent_id, child_id);
-        if parent_connected && !child_connected {
-            Self::connect_inserted_subtree(&mut inner, child_id);
-        }
-    }
-
-    fn link_last_child(inner: &mut DomTreeInner, parent_id: NodeId, child_id: NodeId) {
-        Self::invalidate_cssom_source(inner, parent_id);
-
-        let old_last = inner.nodes.get(parent_id.index())
-            .and_then(|n| n.as_ref())
-            .and_then(|n| n.last_child);
-
+        let mark_leaf_connected = parent_connected && !child_connected && !child_can_be_ancestor;
         if let Some(Some(child)) = inner.nodes.get_mut(child_id.index()) {
             child.parent = Some(parent_id);
             child.prev_sibling = old_last;
             child.next_sibling = None;
+            if mark_leaf_connected {
+                child.connected = true;
+            }
         }
 
         if let Some(old_last_id) = old_last {
@@ -1354,6 +1522,41 @@ impl DomTree {
             }
             parent.last_child = Some(child_id);
         }
+        if parent_connected && !child_connected && child_can_be_ancestor {
+            Self::connect_inserted_subtree(inner, child_id);
+        }
+        true
+    }
+
+    fn link_last_child(inner: &mut DomTreeInner, parent_id: NodeId, child_id: NodeId) {
+        if !inner.external_stylesheets.is_empty() {
+            Self::invalidate_cssom_source(inner, parent_id);
+        }
+        let old_last = inner
+            .nodes
+            .get(parent_id.index())
+            .and_then(Option::as_ref)
+            .and_then(|parent| parent.last_child);
+        if let Some(Some(child)) = inner.nodes.get_mut(child_id.index()) {
+            child.parent = Some(parent_id);
+            child.prev_sibling = old_last;
+            child.next_sibling = None;
+        }
+        if let Some(old_last_id) = old_last {
+            if let Some(Some(old_last_node)) = inner.nodes.get_mut(old_last_id.index()) {
+                old_last_node.next_sibling = Some(child_id);
+            }
+        }
+        if let Some(Some(parent)) = inner.nodes.get_mut(parent_id.index()) {
+            if parent.first_child.is_none() {
+                parent.first_child = Some(child_id);
+            }
+            parent.last_child = Some(child_id);
+        }
+    }
+
+    pub(crate) fn borrow_inner_mut_raw(&self) -> std::cell::RefMut<'_, DomTreeInner> {
+        self.inner.borrow_mut()
     }
 
     pub fn insert_before(&self, existing_id: NodeId, new_sibling_id: NodeId) {
@@ -1449,10 +1652,15 @@ impl DomTree {
         self.parser_depth_cache.set(None);
         self.invalidate_form_caches();
         let mut inner = self.borrow_inner_mut();
+        Self::detach_inner(&mut inner, node_id, disconnect);
+    }
 
+    fn detach_inner(inner: &mut DomTreeInner, node_id: NodeId, disconnect: bool) {
         // The document and registered ShadowRoots have no ordinary parent and
         // cannot be detached through light-tree mutation APIs.
-        if node_id == inner.document || inner.shadow_roots.contains_key(&node_id) {
+        if node_id == inner.document
+            || (!inner.shadow_roots.is_empty() && inner.shadow_roots.contains_key(&node_id))
+        {
             return;
         }
 
@@ -1460,9 +1668,8 @@ impl DomTree {
             Some(node) => (node.parent, node.prev_sibling, node.next_sibling),
             None => return,
         };
-        Self::invalidate_cssom_source(&mut inner, node_id);
+        Self::invalidate_cssom_source(inner, node_id);
         if parent_id.is_some() && !inner.parser_form_owners.is_empty() {
-            let inner = &mut *inner;
             let nodes = &inner.nodes;
             inner.parser_form_owners.retain(|control, form| {
                 !Self::ordinary_ancestor(nodes, node_id, *control)
@@ -1479,7 +1686,7 @@ impl DomTree {
                 Self::ordinary_ancestor(&inner.nodes, node_id, focused)) {
                 inner.focused = None;
             }
-            Self::set_subtree_connected(&mut inner, node_id, false);
+            Self::set_subtree_connected(inner, node_id, false);
         }
 
         if let Some(prev) = prev_id {
@@ -1805,6 +2012,9 @@ impl DomTree {
     }
 
     fn invalidate_form_caches(&self) {
+        if !self.form_cache_active.get() {
+            return;
+        }
         let generation = self.form_cache_generation.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
         self.form_cache_observers.borrow_mut().retain(|observer| {
             if let Some(observer) = observer.upgrade() {
@@ -1817,10 +2027,12 @@ impl DomTree {
     }
 
     pub fn form_cache_generation_handle(&self) -> Arc<AtomicU64> {
+        self.form_cache_active.set(true);
         self.form_cache_generation.clone()
     }
 
     pub fn watch_form_cache_generation(&self, observer: Weak<dyn Fn(u64) + Send + Sync>) {
+        self.form_cache_active.set(true);
         self.form_cache_observers.borrow_mut().push(observer);
     }
 
@@ -1894,7 +2106,7 @@ impl DomTree {
                             .is_some_and(|node| Self::html_tag(node) == Some("form"))
                     });
                 }
-                let mut ids = HashMap::new();
+                let mut ids = FxHashMap::default();
                 Self::visit_form_tree(&inner, root, |nid, node, _| {
                     if node.is_element() {
                         if let Some(id) = node.get_attribute("id") { ids.entry(id.to_owned()).or_insert(nid); }
@@ -1905,6 +2117,7 @@ impl DomTree {
                     inner.nodes.get(nid.index()).and_then(Option::as_ref)
                         .is_some_and(|node| Self::html_tag(node) == Some("form"))
                 });
+                self.form_cache_active.set(true);
                 self.form_id_cache.borrow_mut().insert(root, ids);
                 return found;
             }
@@ -1960,6 +2173,7 @@ impl DomTree {
         let controls: Vec<_> = candidates.into_iter().filter_map(|(nid, explicit)| {
             (!explicit || first_id == Some(form)).then_some(nid)
         }).collect();
+        self.form_cache_active.set(true);
         self.form_controls_cache.borrow_mut().insert(form, controls.clone());
         Some(controls)
     }
@@ -2446,42 +2660,84 @@ impl DomTree {
     }
 
     pub fn append_text(&self, parent_id: NodeId, text: &str) {
-        let last_child_is_text = {
-            let inner = self.inner.borrow();
-            inner.nodes.get(parent_id.index())
-                .and_then(|n| n.as_ref())
-                .and_then(|n| n.last_child)
-                .and_then(|lc| inner.nodes.get(lc.index()))
-                .and_then(|n| n.as_ref())
-                .map(|n| n.is_text())
-                .unwrap_or(false)
+        let mut inner = self.inner.borrow_mut();
+        let Some((parent_connected, old_last)) = inner
+            .nodes
+            .get(parent_id.index())
+            .and_then(Option::as_ref)
+            .map(|parent| (parent.connected, parent.last_child))
+        else {
+            drop(inner);
+            let text_id = self.new_node(NodeData::Text {
+                contents: text.to_owned(),
+            });
+            self.append_child(parent_id, text_id);
+            return;
         };
 
-        if last_child_is_text {
-            // Re-read last_child without unwrap: if it vanished between the two
-            // borrows, fall through to appending a fresh text node rather than
-            // panicking (a panic here aborts the whole engine via V8_Fatal).
-            let last_child_id = {
-                let inner = self.inner.borrow();
-                inner.nodes.get(parent_id.index())
-                    .and_then(|n| n.as_ref())
-                    .and_then(|n| n.last_child)
-            };
-            if let Some(last_child_id) = last_child_id {
-                let mut inner = self.borrow_inner_mut();
-                if let Some(Some(node)) = inner.nodes.get_mut(last_child_id.index()) {
-                    if let NodeData::Text { contents } = &mut node.data {
-                        contents.push_str(text);
-                        return;
-                    }
+        if let Some(last_child_id) = old_last {
+            if let Some(Some(node)) = inner.nodes.get_mut(last_child_id.index()) {
+                if let NodeData::Text { contents } = &mut node.data {
+                    self.mutation_generation
+                        .set(self.mutation_generation.get().wrapping_add(1));
+                    contents.push_str(text);
+                    return;
                 }
             }
         }
 
-        let text_id = self.new_node(NodeData::Text {
-            contents: text.to_string(),
-        });
-        self.append_child(parent_id, text_id);
+        self.parser_depth_cache.set(None);
+        self.mutation_generation
+            .set(self.mutation_generation.get().wrapping_add(1));
+        self.invalidate_form_caches();
+
+        let reused_slot = inner.free_list.pop();
+        let text_id = if let Some(slot) = reused_slot {
+            let generations = inner
+                .node_generations
+                .get_or_insert_with(|| Box::new(NodeAllocationGenerations::default()));
+            generations.next = generations.next.wrapping_add(1).max(1);
+            let generation = generations.next;
+            generations.reused.insert(NodeId(slot), generation);
+            NodeId(slot)
+        } else {
+            NodeId(inner.nodes.len() as u32)
+        };
+
+        let node = Node {
+            id: text_id,
+            connected: parent_connected,
+            parent: Some(parent_id),
+            first_child: None,
+            last_child: None,
+            prev_sibling: old_last,
+            next_sibling: None,
+            data: NodeData::Text {
+                contents: text.to_owned(),
+            },
+        };
+        if reused_slot.is_some() {
+            inner.nodes[text_id.index()] = Some(node);
+        } else {
+            inner.nodes.push(Some(node));
+        }
+
+        if !inner.external_stylesheets.is_empty() {
+            Self::invalidate_cssom_source(&mut inner, parent_id);
+        }
+
+        if let Some(old_last_id) = old_last {
+            if let Some(Some(old_last_node)) = inner.nodes.get_mut(old_last_id.index()) {
+                old_last_node.next_sibling = Some(text_id);
+            }
+        }
+
+        if let Some(Some(parent)) = inner.nodes.get_mut(parent_id.index()) {
+            if parent.first_child.is_none() {
+                parent.first_child = Some(text_id);
+            }
+            parent.last_child = Some(text_id);
+        }
     }
 
     /// The node whose children are a parsed fragment's top-level nodes: the
@@ -2536,8 +2792,7 @@ impl DomTree {
             };
             (None, tree)
         };
-        let needs_inerting = fragment.inner.borrow().element_names.iter()
-            .any(|local| local.as_ref().eq_ignore_ascii_case("script"));
+        let needs_inerting = fragment.may_contain_element_named(&local_name!("script"));
         if eligible && (key.is_some() || fragment.fits_fragment_cache()) {
             self.import_children_from(parent, &fragment, fragment.fragment_root());
             let mut entries = self.parsed_fragments.borrow_mut();

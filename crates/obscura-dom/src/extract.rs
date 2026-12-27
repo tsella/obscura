@@ -8,7 +8,10 @@
 
 use std::borrow::Cow;
 
-use crate::tree::{Attribute, DomTree, NodeData, NodeId};
+use html5ever::LocalName;
+use precomputed_hash::PrecomputedHash;
+
+use crate::tree::{Attribute, DomTree, DomTreeInner, NodeData, NodeId};
 
 /// Defense-in-depth node visit cap mirroring `DomTree::descendants`.
 const MAX_NODES: usize = 5_000_000;
@@ -40,10 +43,93 @@ pub fn extract(
     format: OutputFormat,
     policy: ExtractionPolicy,
 ) -> String {
+    let inner = dom.borrow_inner();
     match format {
-        OutputFormat::Text => extract_text(dom, root, policy),
-        OutputFormat::Markdown => extract_markdown(dom, root, policy),
+        OutputFormat::Text => extract_text_inner(&inner, root, policy),
+        OutputFormat::Markdown => extract_markdown_inner(&inner, root, policy),
     }
+}
+
+/// Find the document's `<body>` (falling back to `<html>` or document root)
+/// via a direct O(1) `document -> html -> body` child walk, falling back to
+/// a full scan only if a synthetic tree nests `<body>` or `<html>` deeper.
+fn find_document_extract_root(dom: &DomTree, inner: &DomTreeInner) -> NodeId {
+    let doc = inner.document;
+    let mut html_id: Option<NodeId> = None;
+    let mut direct_body: Option<NodeId> = None;
+
+    if let Some(doc_node) = inner.nodes.get(doc.index()).and_then(Option::as_ref) {
+        let mut cursor = doc_node.first_child;
+        let mut remaining = inner.nodes.len();
+        while let Some(child_id) = cursor {
+            if remaining == 0 {
+                break;
+            }
+            remaining -= 1;
+            let Some(child) = inner.nodes.get(child_id.index()).and_then(Option::as_ref) else {
+                break;
+            };
+            if let NodeData::Element { name, .. } = &child.data {
+                if name.local == local_name!("html")
+                    || name.local.as_ref().eq_ignore_ascii_case("html")
+                {
+                    if html_id.is_none() {
+                        html_id = Some(child_id);
+                    }
+                    let mut inner_cur = child.first_child;
+                    let mut inner_rem = inner.nodes.len();
+                    while let Some(gc_id) = inner_cur {
+                        if inner_rem == 0 {
+                            break;
+                        }
+                        inner_rem -= 1;
+                        let Some(gc) = inner.nodes.get(gc_id.index()).and_then(Option::as_ref)
+                        else {
+                            break;
+                        };
+                        if let NodeData::Element { name: gc_name, .. } = &gc.data {
+                            if gc_name.local == local_name!("body")
+                                || gc_name.local.as_ref().eq_ignore_ascii_case("body")
+                            {
+                                return gc_id;
+                            }
+                        }
+                        inner_cur = gc.next_sibling;
+                    }
+                } else if direct_body.is_none()
+                    && (name.local == local_name!("body")
+                        || name.local.as_ref().eq_ignore_ascii_case("body"))
+                {
+                    direct_body = Some(child_id);
+                }
+            }
+            cursor = child.next_sibling;
+        }
+    }
+
+    if let Some(body) = direct_body {
+        return body;
+    }
+    if inner
+        .element_name_hashes
+        .contains(&local_name!("body").precomputed_hash())
+    {
+        if let Ok(Some(body)) = dom.query_selector("body") {
+            return body;
+        }
+    }
+    if let Some(html) = html_id {
+        return html;
+    }
+    if inner
+        .element_name_hashes
+        .contains(&local_name!("html").precomputed_hash())
+    {
+        if let Ok(Some(html)) = dom.query_selector("html") {
+            return html;
+        }
+    }
+    doc
 }
 
 /// Extract content from the document's `<body>` (falling back to `<html>`
@@ -53,117 +139,346 @@ pub fn extract_document(
     format: OutputFormat,
     policy: ExtractionPolicy,
 ) -> String {
-    let root = dom
-        .query_selector("body")
-        .ok()
-        .flatten()
-        .or_else(|| dom.query_selector("html").ok().flatten())
-        .unwrap_or_else(|| dom.document());
-    extract(dom, root, format, policy)
-}
-
-fn tag_lower(local: &str) -> Cow<'_, str> {
-    if local.bytes().all(|b| !b.is_ascii_uppercase()) {
-        Cow::Borrowed(local)
-    } else {
-        Cow::Owned(local.to_ascii_lowercase())
+    let inner = dom.borrow_inner();
+    let root = find_document_extract_root(dom, &inner);
+    match format {
+        OutputFormat::Text => extract_text_inner(&inner, root, policy),
+        OutputFormat::Markdown => extract_markdown_inner(&inner, root, policy),
     }
 }
 
-fn is_non_content_tag(tag: &str) -> bool {
-    matches!(
-        tag,
-        "script" | "style" | "noscript" | "link" | "meta" | "template"
-    )
+#[inline]
+fn push_nl_capped(out: &mut String) {
+    let b = out.as_bytes();
+    if b.len() >= 2 && b[b.len() - 1] == b'\n' && b[b.len() - 2] == b'\n' {
+        return;
+    }
+    out.push('\n');
 }
 
-fn is_chrome_tag(tag: &str) -> bool {
-    matches!(tag, "nav" | "header" | "footer" | "aside")
-}
-
-fn should_skip_element(tag: &str, policy: ExtractionPolicy) -> bool {
-    is_non_content_tag(tag)
-        || (matches!(policy, ExtractionPolicy::ReadableContent) && is_chrome_tag(tag))
-}
-
-fn is_text_block_tag(tag: &str) -> bool {
-    matches!(
-        tag,
-        "div"
-            | "p"
-            | "h1"
-            | "h2"
-            | "h3"
-            | "h4"
-            | "h5"
-            | "h6"
-            | "li"
-            | "tr"
-            | "br"
-            | "hr"
-            | "blockquote"
-            | "pre"
-            | "section"
-            | "article"
-            | "main"
-            | "figure"
-            | "figcaption"
-            | "table"
-            | "thead"
-            | "tbody"
-            | "tfoot"
-            | "dl"
-            | "dt"
-            | "dd"
-            | "ul"
-            | "ol"
-    ) || is_chrome_tag(tag)
-}
-
-fn is_html_whitespace(c: char) -> bool {
-    matches!(c, '\t' | '\n' | '\x0C' | '\r' | ' ')
-}
-
-fn append_readable_text_segment(result: &mut String, pending_space: &mut bool, contents: &str) {
-    let trimmed = contents.trim_matches(is_html_whitespace);
-    if trimmed.is_empty() {
-        if contents.chars().any(is_html_whitespace) {
-            *pending_space = true;
+#[inline]
+fn push_str_nl_capped(out: &mut String, s: &str) {
+    if let Some(rest) = s.strip_prefix('\n') {
+        let b = out.as_bytes();
+        if b.len() >= 2 && b[b.len() - 1] == b'\n' && b[b.len() - 2] == b'\n' {
+            out.push_str(rest);
+            return;
         }
+        if rest.starts_with('\n') && b.last() == Some(&b'\n') {
+            out.push_str(rest);
+            return;
+        }
+    }
+    out.push_str(s);
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TextTagKind {
+    SkipAlways,
+    SkipReadable,
+    Block,
+    Inline,
+}
+
+#[inline]
+fn classify_text_tag_str(tag: &str) -> TextTagKind {
+    match tag {
+        "script" | "style" | "noscript" | "link" | "meta" | "template" => TextTagKind::SkipAlways,
+        "nav" | "header" | "footer" | "aside" => TextTagKind::SkipReadable,
+        "div" | "p" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6" | "li" | "tr" | "br" | "hr"
+        | "blockquote" | "pre" | "section" | "article" | "main" | "figure" | "figcaption"
+        | "table" | "thead" | "tbody" | "tfoot" | "dl" | "dt" | "dd" | "ul" | "ol" => {
+            TextTagKind::Block
+        }
+        _ => TextTagKind::Inline,
+    }
+}
+
+#[inline]
+fn classify_text_tag(local: &LocalName) -> TextTagKind {
+    match *local {
+        local_name!("script")
+        | local_name!("style")
+        | local_name!("noscript")
+        | local_name!("link")
+        | local_name!("meta")
+        | local_name!("template") => TextTagKind::SkipAlways,
+        local_name!("nav")
+        | local_name!("header")
+        | local_name!("footer")
+        | local_name!("aside") => TextTagKind::SkipReadable,
+        local_name!("div")
+        | local_name!("p")
+        | local_name!("h1")
+        | local_name!("h2")
+        | local_name!("h3")
+        | local_name!("h4")
+        | local_name!("h5")
+        | local_name!("h6")
+        | local_name!("li")
+        | local_name!("tr")
+        | local_name!("br")
+        | local_name!("hr")
+        | local_name!("blockquote")
+        | local_name!("pre")
+        | local_name!("section")
+        | local_name!("article")
+        | local_name!("main")
+        | local_name!("figure")
+        | local_name!("figcaption")
+        | local_name!("table")
+        | local_name!("thead")
+        | local_name!("tbody")
+        | local_name!("tfoot")
+        | local_name!("dl")
+        | local_name!("dt")
+        | local_name!("dd")
+        | local_name!("ul")
+        | local_name!("ol") => TextTagKind::Block,
+        local_name!("span")
+        | local_name!("a")
+        | local_name!("button")
+        | local_name!("label")
+        | local_name!("input")
+        | local_name!("select")
+        | local_name!("option")
+        | local_name!("form")
+        | local_name!("strong")
+        | local_name!("em")
+        | local_name!("b")
+        | local_name!("i")
+        | local_name!("code")
+        | local_name!("td")
+        | local_name!("th")
+        | local_name!("img")
+        | local_name!("body")
+        | local_name!("html") => TextTagKind::Inline,
+        _ => {
+            let s = local.as_ref();
+            if s.bytes().any(|b| b.is_ascii_uppercase()) {
+                classify_text_tag_str(&s.to_ascii_lowercase())
+            } else {
+                TextTagKind::Inline
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MdTagKind {
+    SkipAlways,
+    SkipReadable,
+    Heading(&'static str),
+    Paragraph,
+    Br,
+    Hr,
+    Strong,
+    Em,
+    Code,
+    Pre,
+    Blockquote,
+    Link,
+    Img,
+    ListOrTable,
+    Li,
+    Tr,
+    DivContainer,
+    PlainContainer,
+    PlainInline,
+}
+
+#[inline]
+fn classify_md_tag_str(tag: &str) -> MdTagKind {
+    match tag {
+        "script" | "style" | "noscript" | "link" | "meta" | "template" => MdTagKind::SkipAlways,
+        "nav" | "header" | "footer" | "aside" => MdTagKind::SkipReadable,
+        "h1" => MdTagKind::Heading("\n# "),
+        "h2" => MdTagKind::Heading("\n## "),
+        "h3" => MdTagKind::Heading("\n### "),
+        "h4" => MdTagKind::Heading("\n#### "),
+        "h5" => MdTagKind::Heading("\n##### "),
+        "h6" => MdTagKind::Heading("\n###### "),
+        "p" => MdTagKind::Paragraph,
+        "br" => MdTagKind::Br,
+        "hr" => MdTagKind::Hr,
+        "strong" | "b" => MdTagKind::Strong,
+        "em" | "i" => MdTagKind::Em,
+        "code" => MdTagKind::Code,
+        "pre" => MdTagKind::Pre,
+        "blockquote" => MdTagKind::Blockquote,
+        "a" => MdTagKind::Link,
+        "img" => MdTagKind::Img,
+        "ul" | "ol" | "table" => MdTagKind::ListOrTable,
+        "li" => MdTagKind::Li,
+        "tr" => MdTagKind::Tr,
+        "div" | "section" | "article" | "main" => MdTagKind::DivContainer,
+        "body" | "html" | "thead" | "tbody" | "tfoot" | "dl" | "figure" => {
+            MdTagKind::PlainContainer
+        }
+        _ => MdTagKind::PlainInline,
+    }
+}
+
+#[inline]
+fn classify_md_tag(local: &LocalName) -> MdTagKind {
+    match *local {
+        local_name!("div")
+        | local_name!("section")
+        | local_name!("article")
+        | local_name!("main") => MdTagKind::DivContainer,
+        local_name!("span")
+        | local_name!("button")
+        | local_name!("label")
+        | local_name!("input")
+        | local_name!("select")
+        | local_name!("option")
+        | local_name!("form")
+        | local_name!("td")
+        | local_name!("th") => MdTagKind::PlainInline,
+        local_name!("p") => MdTagKind::Paragraph,
+        local_name!("a") => MdTagKind::Link,
+        local_name!("li") => MdTagKind::Li,
+        local_name!("ul") | local_name!("ol") | local_name!("table") => MdTagKind::ListOrTable,
+        local_name!("h1") => MdTagKind::Heading("\n# "),
+        local_name!("h2") => MdTagKind::Heading("\n## "),
+        local_name!("h3") => MdTagKind::Heading("\n### "),
+        local_name!("h4") => MdTagKind::Heading("\n#### "),
+        local_name!("h5") => MdTagKind::Heading("\n##### "),
+        local_name!("h6") => MdTagKind::Heading("\n###### "),
+        local_name!("nav")
+        | local_name!("header")
+        | local_name!("footer")
+        | local_name!("aside") => MdTagKind::SkipReadable,
+        local_name!("script")
+        | local_name!("style")
+        | local_name!("noscript")
+        | local_name!("link")
+        | local_name!("meta")
+        | local_name!("template") => MdTagKind::SkipAlways,
+        local_name!("strong") | local_name!("b") => MdTagKind::Strong,
+        local_name!("em") | local_name!("i") => MdTagKind::Em,
+        local_name!("code") => MdTagKind::Code,
+        local_name!("pre") => MdTagKind::Pre,
+        local_name!("blockquote") => MdTagKind::Blockquote,
+        local_name!("br") => MdTagKind::Br,
+        local_name!("hr") => MdTagKind::Hr,
+        local_name!("img") => MdTagKind::Img,
+        local_name!("tr") => MdTagKind::Tr,
+        local_name!("body")
+        | local_name!("html")
+        | local_name!("thead")
+        | local_name!("tbody")
+        | local_name!("tfoot")
+        | local_name!("dl")
+        | local_name!("figure") => MdTagKind::PlainContainer,
+        _ => {
+            let s = local.as_ref();
+            if s.bytes().any(|b| b.is_ascii_uppercase()) {
+                classify_md_tag_str(&s.to_ascii_lowercase())
+            } else {
+                MdTagKind::PlainInline
+            }
+        }
+    }
+}
+
+#[inline]
+fn is_html_ws_byte(b: u8) -> bool {
+    matches!(b, b'\t' | b'\n' | b'\x0C' | b'\r' | b' ')
+}
+
+#[inline]
+fn trim_html_ws(s: &str) -> &str {
+    let bytes = s.as_bytes();
+    let mut start = 0;
+    let mut end = bytes.len();
+    while start < end && bytes[start] <= b' ' && is_html_ws_byte(bytes[start]) {
+        start += 1;
+    }
+    while end > start && bytes[end - 1] <= b' ' && is_html_ws_byte(bytes[end - 1]) {
+        end -= 1;
+    }
+    &s[start..end]
+}
+
+#[inline]
+fn append_readable_text_segment(result: &mut String, pending_space: &mut bool, contents: &str) {
+    let bytes = contents.as_bytes();
+    if bytes.is_empty() {
+        return;
+    }
+    let trimmed = trim_html_ws(contents);
+    if trimmed.is_empty() {
+        // Every byte was HTML whitespace since bytes is non-empty and trimmed is empty.
+        *pending_space = true;
         return;
     }
 
-    let begins_with_space = contents.chars().next().is_some_and(is_html_whitespace);
-    let result_ends_with_space = result.chars().next_back().is_some_and(char::is_whitespace);
-    if (*pending_space || begins_with_space) && !result.is_empty() && !result_ends_with_space {
-        result.push(' ');
+    let begins_with_space = bytes[0] <= b' ' && is_html_ws_byte(bytes[0]);
+    if (*pending_space || begins_with_space) && !result.is_empty() {
+        let last = result.as_bytes()[result.len() - 1];
+        let ends_ws = if last < 0x80 {
+            last.is_ascii_whitespace()
+        } else {
+            result.chars().next_back().is_some_and(char::is_whitespace)
+        };
+        if !ends_ws {
+            result.push(' ');
+        }
     }
     result.push_str(trimmed);
-    *pending_space = contents.chars().next_back().is_some_and(is_html_whitespace);
+    let last_in = bytes[bytes.len() - 1];
+    *pending_space = last_in <= b' ' && is_html_ws_byte(last_in);
 }
 
-fn push_children_reverse<T>(
-    dom: &DomTree,
+#[inline]
+fn push_children_reverse_inner<T>(
+    inner: &DomTreeInner,
     parent_id: NodeId,
     stack: &mut Vec<T>,
     mut wrap: impl FnMut(NodeId) -> T,
 ) {
-    let mut cursor = dom.get_node(parent_id).and_then(|node| node.last_child);
+    let mut cursor = inner
+        .nodes
+        .get(parent_id.index())
+        .and_then(Option::as_ref)
+        .and_then(|node| node.last_child);
     while let Some(child_id) = cursor {
         stack.push(wrap(child_id));
-        cursor = dom.get_node(child_id).and_then(|node| node.prev_sibling);
+        cursor = inner
+            .nodes
+            .get(child_id.index())
+            .and_then(Option::as_ref)
+            .and_then(|node| node.prev_sibling);
     }
 }
 
-fn extract_text(dom: &DomTree, root: NodeId, policy: ExtractionPolicy) -> String {
+#[inline]
+fn trim_tail_in_place(out: &mut String, start: usize) {
+    let slice = &out[start..];
+    let trimmed = slice.trim();
+    if trimmed.len() == slice.len() {
+        return;
+    }
+    let lead = trimmed.as_ptr() as usize - slice.as_ptr() as usize;
+    let trimmed_len = trimmed.len();
+    out.truncate(start + lead + trimmed_len);
+    if lead > 0 {
+        out.drain(start..start + lead);
+    }
+}
+
+fn extract_text_inner(inner: &DomTreeInner, root: NodeId, policy: ExtractionPolicy) -> String {
     enum Work {
         Visit(NodeId),
         Newline,
     }
 
-    let mut result = String::new();
+    let readable = matches!(policy, ExtractionPolicy::ReadableContent);
+    let mut result = String::with_capacity((inner.nodes.len() * 4).clamp(256, 65_536));
     let mut pending_space = false;
-    let mut stack: Vec<Work> = vec![Work::Visit(root)];
+    let mut stack: Vec<Work> = Vec::with_capacity(64);
+    stack.push(Work::Visit(root));
     let mut visited = 0usize;
 
     while let Some(work) = stack.pop() {
@@ -181,7 +496,7 @@ fn extract_text(dom: &DomTree, root: NodeId, policy: ExtractionPolicy) -> String
             break;
         }
 
-        let Some(node) = dom.get_node(id) else {
+        let Some(node) = inner.nodes.get(id.index()).and_then(Option::as_ref) else {
             continue;
         };
 
@@ -190,19 +505,73 @@ fn extract_text(dom: &DomTree, root: NodeId, policy: ExtractionPolicy) -> String
                 append_readable_text_segment(&mut result, &mut pending_space, contents);
             }
             NodeData::Element { name, .. } => {
-                let tag = tag_lower(name.local.as_ref());
-                if should_skip_element(tag.as_ref(), policy) {
-                    continue;
-                }
-                if is_text_block_tag(tag.as_ref()) {
+                let kind = classify_text_tag(&name.local);
+                let is_block = match kind {
+                    TextTagKind::SkipAlways => continue,
+                    TextTagKind::SkipReadable => {
+                        if readable {
+                            continue;
+                        }
+                        true
+                    }
+                    TextTagKind::Block => true,
+                    TextTagKind::Inline => false,
+                };
+                if is_block {
                     result.push('\n');
                     pending_space = false;
-                    stack.push(Work::Newline);
+                    // Fast path: single text child inside a block element (e.g. <p>text</p>, <h2>text</h2>).
+                    if let Some(first_id) = node.first_child {
+                        if Some(first_id) == node.last_child {
+                            if let Some(child) =
+                                inner.nodes.get(first_id.index()).and_then(Option::as_ref)
+                            {
+                                if let NodeData::Text { contents } = &child.data {
+                                    visited += 1;
+                                    if visited > MAX_NODES {
+                                        break;
+                                    }
+                                    append_readable_text_segment(
+                                        &mut result,
+                                        &mut pending_space,
+                                        contents,
+                                    );
+                                    result.push('\n');
+                                    pending_space = false;
+                                    continue;
+                                }
+                            }
+                        }
+                        stack.push(Work::Newline);
+                        push_children_reverse_inner(inner, id, &mut stack, Work::Visit);
+                    } else {
+                        result.push('\n');
+                    }
+                } else if let Some(first_id) = node.first_child {
+                    // Fast path: single text child inside an inline element (e.g. <span>text</span>).
+                    if Some(first_id) == node.last_child {
+                        if let Some(child) =
+                            inner.nodes.get(first_id.index()).and_then(Option::as_ref)
+                        {
+                            if let NodeData::Text { contents } = &child.data {
+                                visited += 1;
+                                if visited > MAX_NODES {
+                                    break;
+                                }
+                                append_readable_text_segment(
+                                    &mut result,
+                                    &mut pending_space,
+                                    contents,
+                                );
+                                continue;
+                            }
+                        }
+                    }
+                    push_children_reverse_inner(inner, id, &mut stack, Work::Visit);
                 }
-                push_children_reverse(dom, id, &mut stack, Work::Visit);
             }
             NodeData::Document => {
-                push_children_reverse(dom, id, &mut stack, Work::Visit);
+                push_children_reverse_inner(inner, id, &mut stack, Work::Visit);
             }
             NodeData::Doctype { .. }
             | NodeData::Comment { .. }
@@ -210,15 +579,36 @@ fn extract_text(dom: &DomTree, root: NodeId, policy: ExtractionPolicy) -> String
         }
     }
 
-    result.trim().to_string()
+    trim_tail_in_place(&mut result, 0);
+    result
 }
 
-fn get_attr<'a>(attrs: &'a [Attribute], name: &str) -> &'a str {
-    attrs
-        .iter()
-        .find(|attr| attr.name.prefix.is_none() && attr.name.local.as_ref().eq_ignore_ascii_case(name))
-        .map(|attr| attr.value.as_str())
-        .unwrap_or("")
+#[inline]
+fn get_attr_local<'a>(attrs: &'a [Attribute], atom: &LocalName, name: &str) -> &'a str {
+    for attr in attrs {
+        if attr.name.prefix.is_none()
+            && (attr.name.local == *atom || attr.name.local.as_ref().eq_ignore_ascii_case(name))
+        {
+            return attr.value.as_str();
+        }
+    }
+    ""
+}
+
+fn collapse_triple_newlines_in_place(out: &mut String) {
+    if !out.contains("\n\n\n") {
+        return;
+    }
+    let mut run = 0usize;
+    out.retain(|ch| {
+        if ch == '\n' {
+            run += 1;
+            run <= 2
+        } else {
+            run = 0;
+            true
+        }
+    });
 }
 
 fn collapse_triple_newlines(input: &str) -> Cow<'_, str> {
@@ -241,176 +631,261 @@ fn collapse_triple_newlines(input: &str) -> Cow<'_, str> {
     Cow::Owned(out)
 }
 
-fn node_is_tag(dom: &DomTree, id: NodeId, expected: &str) -> bool {
-    dom.get_node(id).is_some_and(|node| match &node.data {
-        NodeData::Element { name, .. } => name.local.as_ref().eq_ignore_ascii_case(expected),
-        _ => false,
-    })
+#[inline]
+fn node_is_tag_inner(inner: &DomTreeInner, id: NodeId, atom: &LocalName, expected: &str) -> bool {
+    inner
+        .nodes
+        .get(id.index())
+        .and_then(Option::as_ref)
+        .is_some_and(|node| match &node.data {
+            NodeData::Element { name, .. } => {
+                name.local == *atom || name.local.as_ref().eq_ignore_ascii_case(expected)
+            }
+            _ => false,
+        })
 }
 
-fn is_markdown_container_tag(tag: &str) -> bool {
-    matches!(
-        tag,
-        "body"
-            | "html"
-            | "main"
-            | "div"
-            | "section"
-            | "article"
-            | "aside"
-            | "nav"
-            | "header"
-            | "footer"
-            | "ul"
-            | "ol"
-            | "table"
-            | "thead"
-            | "tbody"
-            | "tfoot"
-            | "dl"
-            | "figure"
-    )
+#[inline]
+fn is_container_newline_ws(contents: &str) -> bool {
+    let mut has_nl = false;
+    for &b in contents.as_bytes() {
+        if b == b'\n' {
+            has_nl = true;
+        } else if !is_html_ws_byte(b) {
+            return false;
+        }
+    }
+    has_nl
+}
+
+enum MdExit {
+    None,
+    Suffix(&'static str),
+    TrimAndSuffix { start: usize, suffix: &'static str },
+    Link { start: usize, node_id: NodeId },
+    Blockquote { start: usize },
+    TableRow,
 }
 
 struct MdFrame {
     node_id: NodeId,
     next_child: Option<NodeId>,
-    children: String,
-    cells: Option<Vec<String>>,
-    is_element: bool,
     is_container: bool,
-    parent_is_ol: bool,
+    is_tr: bool,
+    tr_cells: usize,
+    exit: MdExit,
+    /// When this frame is a direct element child of a `<tr>`, records the
+    /// starting offset in `out` so the cell output is trimmed in-place on exit.
+    tr_cell_start: Option<usize>,
 }
 
-fn format_markdown_frame(dom: &DomTree, frame: MdFrame) -> String {
-    let Some(node) = dom.get_node(frame.node_id) else {
-        return String::new();
-    };
-    let NodeData::Element { name, attrs, .. } = &node.data else {
-        return frame.children;
-    };
+/// Emit enter prefix into `out` and return either `Some((exit, is_container, is_tr))`
+/// to descend into children, or `None` if this element is leaf-formatted (`br`/`hr`/`img`).
+#[inline]
+fn enter_markdown_kind(
+    out: &mut String,
+    node_id: NodeId,
+    kind: MdTagKind,
+    attrs: &[Attribute],
+    parent_is_ol: bool,
+) -> Option<(MdExit, bool, bool)> {
+    match kind {
+        MdTagKind::Heading(prefix) => {
+            push_str_nl_capped(out, prefix);
+            Some((
+                MdExit::TrimAndSuffix {
+                    start: out.len(),
+                    suffix: "\n\n",
+                },
+                false,
+                false,
+            ))
+        }
+        MdTagKind::Paragraph => {
+            push_nl_capped(out);
+            Some((
+                MdExit::TrimAndSuffix {
+                    start: out.len(),
+                    suffix: "\n\n",
+                },
+                false,
+                false,
+            ))
+        }
+        MdTagKind::Br => {
+            push_nl_capped(out);
+            None
+        }
+        MdTagKind::Hr => {
+            push_str_nl_capped(out, "\n---\n\n");
+            None
+        }
+        MdTagKind::Strong => {
+            out.push_str("**");
+            Some((MdExit::Suffix("**"), false, false))
+        }
+        MdTagKind::Em => {
+            out.push('*');
+            Some((MdExit::Suffix("*"), false, false))
+        }
+        MdTagKind::Code => {
+            out.push('`');
+            Some((MdExit::Suffix("`"), false, false))
+        }
+        MdTagKind::Pre => {
+            push_str_nl_capped(out, "\n```\n");
+            Some((MdExit::Suffix("\n```\n\n"), false, false))
+        }
+        MdTagKind::Blockquote => Some((MdExit::Blockquote { start: out.len() }, false, false)),
+        MdTagKind::Link => Some((
+            MdExit::Link {
+                start: out.len(),
+                node_id,
+            },
+            false,
+            false,
+        )),
+        MdTagKind::Img => {
+            let src = get_attr_local(attrs, &local_name!("src"), "src");
+            let alt = get_attr_local(attrs, &local_name!("alt"), "alt");
+            out.push_str("![");
+            out.push_str(alt);
+            out.push_str("](");
+            out.push_str(src);
+            out.push(')');
+            None
+        }
+        MdTagKind::ListOrTable => {
+            push_nl_capped(out);
+            Some((MdExit::Suffix("\n"), true, false))
+        }
+        MdTagKind::Li => {
+            out.push_str(if parent_is_ol { "1. " } else { "- " });
+            Some((
+                MdExit::TrimAndSuffix {
+                    start: out.len(),
+                    suffix: "\n",
+                },
+                false,
+                false,
+            ))
+        }
+        MdTagKind::Tr => {
+            out.push_str("| ");
+            Some((MdExit::TableRow, false, true))
+        }
+        MdTagKind::DivContainer | MdTagKind::SkipReadable => {
+            push_nl_capped(out);
+            Some((MdExit::None, true, false))
+        }
+        MdTagKind::PlainContainer => Some((MdExit::None, true, false)),
+        MdTagKind::PlainInline | MdTagKind::SkipAlways => Some((MdExit::None, false, false)),
+    }
+}
 
-    let tag = tag_lower(name.local.as_ref());
-    let children = collapse_triple_newlines(&frame.children);
-
-    match tag.as_ref() {
-        "h1" => format!("\n# {}\n\n", children.trim()),
-        "h2" => format!("\n## {}\n\n", children.trim()),
-        "h3" => format!("\n### {}\n\n", children.trim()),
-        "h4" => format!("\n#### {}\n\n", children.trim()),
-        "h5" => format!("\n##### {}\n\n", children.trim()),
-        "h6" => format!("\n###### {}\n\n", children.trim()),
-        "p" => format!("\n{}\n\n", children.trim()),
-        "br" => "\n".to_string(),
-        "hr" => "\n---\n\n".to_string(),
-        "strong" | "b" => format!("**{}**", children),
-        "em" | "i" => format!("*{}*", children),
-        "code" => format!("`{}`", children),
-        "pre" => format!("\n```\n{}\n```\n\n", children),
-        "blockquote" => {
-            let quoted = children.trim().replace('\n', "\n> ");
-            format!("\n> {}\n\n", quoted)
+#[inline]
+fn finish_markdown_frame(inner: &DomTreeInner, out: &mut String, frame: MdFrame) {
+    match frame.exit {
+        MdExit::None => {}
+        MdExit::Suffix(s) => push_str_nl_capped(out, s),
+        MdExit::TrimAndSuffix { start, suffix } => {
+            trim_tail_in_place(out, start);
+            push_str_nl_capped(out, suffix);
         }
-        "a" => {
-            let href = get_attr(attrs, "href");
-            let text = children.trim();
-            if !href.is_empty() && !text.is_empty() {
-                format!("[{}]({})", text, href)
-            } else {
-                children.into_owned()
-            }
-        }
-        "img" => {
-            let src = get_attr(attrs, "src");
-            let alt = get_attr(attrs, "alt");
-            format!("![{}]({})", alt, src)
-        }
-        "ul" | "ol" | "table" => format!("\n{}\n", children),
-        "li" => {
-            let bullet = if frame.parent_is_ol { "1. " } else { "- " };
-            format!("{}{}\n", bullet, children.trim())
-        }
-        "tr" => {
-            let mut row = String::from("| ");
-            if let Some(cells) = frame.cells {
-                for (idx, cell) in cells.iter().enumerate() {
-                    if idx > 0 {
-                        row.push_str(" | ");
-                    }
-                    row.push_str(cell.trim());
+        MdExit::Link { start, node_id } => {
+            if let Some(NodeData::Element { attrs, .. }) = inner
+                .nodes
+                .get(node_id.index())
+                .and_then(Option::as_ref)
+                .map(|n| &n.data)
+            {
+                let href = get_attr_local(attrs, &local_name!("href"), "href");
+                if !href.is_empty() && !out[start..].trim().is_empty() {
+                    trim_tail_in_place(out, start);
+                    out.insert(start, '[');
+                    out.push_str("](");
+                    out.push_str(href);
+                    out.push(')');
                 }
             }
-            row.push_str(" |\n");
-            row
         }
-        "div" | "section" | "article" | "main" | "aside" | "nav" | "header" | "footer" => {
-            let mut out = String::with_capacity(children.len() + 1);
-            out.push('\n');
-            out.push_str(&children);
-            out
+        MdExit::Blockquote { start } => {
+            let raw = out.split_off(start);
+            let collapsed = collapse_triple_newlines(&raw);
+            let quoted = collapsed.trim().replace('\n', "\n> ");
+            push_str_nl_capped(out, "\n> ");
+            out.push_str(&quoted);
+            push_str_nl_capped(out, "\n\n");
         }
-        _ => children.into_owned(),
+        MdExit::TableRow => {
+            out.push_str(" |\n");
+        }
+    }
+    if let Some(cell_start) = frame.tr_cell_start {
+        trim_tail_in_place(out, cell_start);
     }
 }
 
-fn attach_frame_output(parent: &mut MdFrame, child_is_element: bool, out: String) {
-    if let Some(ref mut cells) = parent.cells {
-        if child_is_element {
-            cells.push(out);
-        }
-    } else {
-        parent.children.push_str(&out);
-    }
-}
-
-fn extract_markdown(dom: &DomTree, root: NodeId, policy: ExtractionPolicy) -> String {
-    let Some(root_node) = dom.get_node(root) else {
+fn extract_markdown_inner(inner: &DomTreeInner, root: NodeId, policy: ExtractionPolicy) -> String {
+    let Some(root_node) = inner.nodes.get(root.index()).and_then(Option::as_ref) else {
         return String::new();
     };
+
+    let readable = matches!(policy, ExtractionPolicy::ReadableContent);
+    let mut out = String::with_capacity((inner.nodes.len() * 4).clamp(256, 65_536));
 
     let initial_frame = match &root_node.data {
         NodeData::Text { contents } => {
             return collapse_triple_newlines(contents).trim().to_string();
         }
-        NodeData::Element { name, .. } => {
-            let tag = tag_lower(name.local.as_ref());
-            if should_skip_element(tag.as_ref(), policy) {
+        NodeData::Element { name, attrs, .. } => {
+            let kind = classify_md_tag(&name.local);
+            if kind == MdTagKind::SkipAlways || (readable && kind == MdTagKind::SkipReadable) {
                 return String::new();
             }
-            let parent_is_ol = tag.as_ref() == "li"
+            let parent_is_ol = kind == MdTagKind::Li
                 && root_node
                     .parent
-                    .is_some_and(|parent_id| node_is_tag(dom, parent_id, "ol"));
+                    .is_some_and(|pid| node_is_tag_inner(inner, pid, &local_name!("ol"), "ol"));
+            let Some((exit, is_container, is_tr)) =
+                enter_markdown_kind(&mut out, root, kind, attrs, parent_is_ol)
+            else {
+                collapse_triple_newlines_in_place(&mut out);
+                trim_tail_in_place(&mut out, 0);
+                return out;
+            };
             MdFrame {
                 node_id: root,
                 next_child: root_node.first_child,
-                children: String::new(),
-                cells: (tag.as_ref() == "tr").then(Vec::new),
-                is_element: true,
-                is_container: is_markdown_container_tag(tag.as_ref()),
-                parent_is_ol,
+                is_container,
+                is_tr,
+                tr_cells: 0,
+                exit,
+                tr_cell_start: None,
             }
         }
         NodeData::Document => MdFrame {
             node_id: root,
             next_child: root_node.first_child,
-            children: String::new(),
-            cells: None,
-            is_element: false,
             is_container: true,
-            parent_is_ol: false,
+            is_tr: false,
+            tr_cells: 0,
+            exit: MdExit::None,
+            tr_cell_start: None,
         },
         NodeData::Doctype { .. }
         | NodeData::Comment { .. }
         | NodeData::ProcessingInstruction { .. } => return String::new(),
     };
 
-    let mut stack = vec![initial_frame];
+    let mut stack = Vec::with_capacity(64);
+    stack.push(initial_frame);
     let mut visited = 1usize;
 
     while let Some(frame) = stack.last_mut() {
         if let Some(child_id) = frame.next_child {
-            let Some(child_node) = dom.get_node(child_id) else {
+            let Some(child_node) = inner.nodes.get(child_id.index()).and_then(Option::as_ref)
+            else {
                 frame.next_child = None;
                 continue;
             };
@@ -423,35 +898,118 @@ fn extract_markdown(dom: &DomTree, root: NodeId, policy: ExtractionPolicy) -> St
 
             match &child_node.data {
                 NodeData::Text { contents } => {
-                    if frame.cells.is_none() {
-                        if frame.is_container
-                            && contents.contains('\n')
-                            && contents.chars().all(is_html_whitespace)
-                        {
-                            frame.children.push('\n');
+                    if !frame.is_tr {
+                        if frame.is_container && is_container_newline_ws(contents) {
+                            push_nl_capped(&mut out);
                         } else {
-                            frame.children.push_str(contents);
+                            out.push_str(contents);
                         }
                     }
                 }
-                NodeData::Element { name, .. } => {
-                    let tag = tag_lower(name.local.as_ref());
-                    if should_skip_element(tag.as_ref(), policy) {
+                NodeData::Element { name, attrs, .. } => {
+                    let kind = classify_md_tag(&name.local);
+                    if kind == MdTagKind::SkipAlways
+                        || (readable && kind == MdTagKind::SkipReadable)
+                    {
                         continue;
                     }
-                    let parent_is_ol =
-                        tag.as_ref() == "li" && node_is_tag(dom, frame.node_id, "ol");
-                    let cells = (tag.as_ref() == "tr").then(Vec::new);
-                    let is_container = is_markdown_container_tag(tag.as_ref());
+                    let tr_cell_start = if frame.is_tr {
+                        if frame.tr_cells > 0 {
+                            out.push_str(" | ");
+                        }
+                        frame.tr_cells += 1;
+                        Some(out.len())
+                    } else {
+                        None
+                    };
+                    // Fast path: common leaf elements with a single text child
+                    // (e.g. <span>text</span>, <p>text</p>, <h2>text</h2>).
+                    if tr_cell_start.is_none() {
+                        match kind {
+                            MdTagKind::PlainInline => match child_node.first_child {
+                                None => continue,
+                                Some(gc_id) if Some(gc_id) == child_node.last_child => {
+                                    if let Some(gc) =
+                                        inner.nodes.get(gc_id.index()).and_then(Option::as_ref)
+                                    {
+                                        if let NodeData::Text { contents } = &gc.data {
+                                            visited += 1;
+                                            if visited > MAX_NODES {
+                                                break;
+                                            }
+                                            out.push_str(contents);
+                                            continue;
+                                        }
+                                    }
+                                }
+                                _ => {}
+                            },
+                            MdTagKind::Paragraph => {
+                                if let Some(gc_id) = child_node.first_child {
+                                    if Some(gc_id) == child_node.last_child {
+                                        if let Some(gc) = inner
+                                            .nodes
+                                            .get(gc_id.index())
+                                            .and_then(Option::as_ref)
+                                        {
+                                            if let NodeData::Text { contents } = &gc.data {
+                                                visited += 1;
+                                                if visited > MAX_NODES {
+                                                    break;
+                                                }
+                                                push_nl_capped(&mut out);
+                                                out.push_str(contents.trim());
+                                                push_str_nl_capped(&mut out, "\n\n");
+                                                continue;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            MdTagKind::Heading(prefix) => {
+                                if let Some(gc_id) = child_node.first_child {
+                                    if Some(gc_id) == child_node.last_child {
+                                        if let Some(gc) = inner
+                                            .nodes
+                                            .get(gc_id.index())
+                                            .and_then(Option::as_ref)
+                                        {
+                                            if let NodeData::Text { contents } = &gc.data {
+                                                visited += 1;
+                                                if visited > MAX_NODES {
+                                                    break;
+                                                }
+                                                push_str_nl_capped(&mut out, prefix);
+                                                out.push_str(contents.trim());
+                                                push_str_nl_capped(&mut out, "\n\n");
+                                                continue;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    let parent_is_ol = kind == MdTagKind::Li
+                        && node_is_tag_inner(inner, frame.node_id, &local_name!("ol"), "ol");
+                    let Some((exit, is_container, is_tr)) =
+                        enter_markdown_kind(&mut out, child_id, kind, attrs, parent_is_ol)
+                    else {
+                        if let Some(cell_start) = tr_cell_start {
+                            trim_tail_in_place(&mut out, cell_start);
+                        }
+                        continue;
+                    };
                     let first_child = child_node.first_child;
                     stack.push(MdFrame {
                         node_id: child_id,
                         next_child: first_child,
-                        children: String::new(),
-                        cells,
-                        is_element: true,
                         is_container,
-                        parent_is_ol,
+                        is_tr,
+                        tr_cells: 0,
+                        exit,
+                        tr_cell_start,
                     });
                 }
                 NodeData::Document => {
@@ -459,11 +1017,11 @@ fn extract_markdown(dom: &DomTree, root: NodeId, policy: ExtractionPolicy) -> St
                     stack.push(MdFrame {
                         node_id: child_id,
                         next_child: first_child,
-                        children: String::new(),
-                        cells: None,
-                        is_element: false,
                         is_container: true,
-                        parent_is_ol: false,
+                        is_tr: false,
+                        tr_cells: 0,
+                        exit: MdExit::None,
+                        tr_cell_start: None,
                     });
                 }
                 NodeData::Doctype { .. }
@@ -476,27 +1034,16 @@ fn extract_markdown(dom: &DomTree, root: NodeId, policy: ExtractionPolicy) -> St
         let Some(finished) = stack.pop() else {
             break;
         };
-        let child_is_element = finished.is_element;
-        let out = format_markdown_frame(dom, finished);
-        if let Some(parent) = stack.last_mut() {
-            attach_frame_output(parent, child_is_element, out);
-        } else {
-            return collapse_triple_newlines(&out).trim().to_string();
-        }
+        finish_markdown_frame(inner, &mut out, finished);
     }
 
     // Only reached if MAX_NODES tripped mid-walk: unwind remaining frames cleanly.
-    let mut final_out = String::new();
     while let Some(finished) = stack.pop() {
-        let child_is_element = finished.is_element;
-        let out = format_markdown_frame(dom, finished);
-        if let Some(parent) = stack.last_mut() {
-            attach_frame_output(parent, child_is_element, out);
-        } else {
-            final_out = out;
-        }
+        finish_markdown_frame(inner, &mut out, finished);
     }
-    collapse_triple_newlines(&final_out).trim().to_string()
+    collapse_triple_newlines_in_place(&mut out);
+    trim_tail_in_place(&mut out, 0);
+    out
 }
 
 #[cfg(test)]
@@ -689,6 +1236,48 @@ Line 2</blockquote>
         assert_eq!(
             extract(&dom, body, OutputFormat::Markdown, ExtractionPolicy::FullDocument),
             expected
+        );
+    }
+
+    #[test]
+    fn extract_document_handles_missing_body_and_uppercase_synthetic_tags() {
+        let dom = DomTree::new();
+        let html = make_element(&dom, "HTML");
+        let body = make_element(&dom, "BODY");
+        let h2 = make_element(&dom, "H2");
+        let p = make_element(&dom, "P");
+        let script = make_element(&dom, "SCRIPT");
+        let nav = make_element(&dom, "NAV");
+        dom.append_child(h2, make_text(&dom, "  Heading  "));
+        dom.append_child(p, make_text(&dom, "Paragraph text"));
+        dom.append_child(script, make_text(&dom, "secret()"));
+        dom.append_child(nav, make_text(&dom, "Skip Nav"));
+        dom.append_child(body, nav);
+        dom.append_child(body, h2);
+        dom.append_child(body, p);
+        dom.append_child(body, script);
+        dom.append_child(html, body);
+        dom.append_child(dom.document(), html);
+
+        assert_eq!(
+            extract_document(&dom, OutputFormat::Markdown, ExtractionPolicy::ReadableContent),
+            "## Heading\n\nParagraph text"
+        );
+        assert_eq!(
+            extract_document(&dom, OutputFormat::Text, ExtractionPolicy::ReadableContent),
+            "Heading\n\nParagraph text"
+        );
+
+        // Fragment without <html> or <body> falls back cleanly to document root.
+        let frag = DomTree::new();
+        let div = make_element(&frag, "div");
+        dom.append_child(div, make_text(&dom, "unused"));
+        let p2 = make_element(&frag, "p");
+        frag.append_child(p2, make_text(&frag, "Fragment body"));
+        frag.append_child(frag.document(), p2);
+        assert_eq!(
+            extract_document(&frag, OutputFormat::Text, ExtractionPolicy::ReadableContent),
+            "Fragment body"
         );
     }
 }

@@ -11,6 +11,29 @@ use crate::tree::{Attribute, DomTree, NodeData, NodeId, ShadowRootMode};
 const MAX_PARSER_DEPTH: usize = 512;
 
 impl DomTree {
+    fn parser_insertion_parent_inner(
+        inner: &crate::tree::DomTreeInner,
+        parent: NodeId,
+    ) -> (NodeId, Option<usize>) {
+        let mut depth = 0;
+        let mut current = parent;
+        while let Some(up) = inner.nodes.get(current.index())
+            .and_then(Option::as_ref).and_then(|node| node.parent)
+        {
+            depth += 1;
+            if depth > MAX_PARSER_DEPTH {
+                let insertion_parent = inner.nodes.get(parent.index()).and_then(Option::as_ref)
+                    .and_then(|node| node.parent).unwrap_or(parent);
+                let known_depth = inner.nodes.get(up.index()).and_then(Option::as_ref)
+                    .is_some_and(|node| node.parent.is_none()).then_some(depth - 1);
+                return (insertion_parent, known_depth);
+            }
+            current = up;
+        }
+        (parent, Some(depth))
+    }
+
+    #[cfg(test)]
     fn parser_insertion_parent(&self, parent: NodeId) -> (NodeId, Option<usize>) {
         if let Some((previous_parent, parent_depth, previous_child, child_depth)) =
             self.parser_depth_cache.get()
@@ -31,22 +54,7 @@ impl DomTree {
             }
         }
         let inner = self.borrow_inner();
-        let mut depth = 0;
-        let mut current = parent;
-        while let Some(up) = inner.nodes.get(current.index())
-            .and_then(Option::as_ref).and_then(|node| node.parent)
-        {
-            depth += 1;
-            if depth > MAX_PARSER_DEPTH {
-                let insertion_parent = inner.nodes.get(parent.index()).and_then(Option::as_ref)
-                    .and_then(|node| node.parent).unwrap_or(parent);
-                let known_depth = inner.nodes.get(up.index()).and_then(Option::as_ref)
-                    .is_some_and(|node| node.parent.is_none()).then_some(depth - 1);
-                return (insertion_parent, known_depth);
-            }
-            current = up;
-        }
-        (parent, Some(depth))
+        Self::parser_insertion_parent_inner(&inner, parent)
     }
 }
 
@@ -186,43 +194,43 @@ impl TreeSink for DomTree {
         attrs: Vec<HtmlAttribute>,
         flags: ElementFlags,
     ) -> NodeId {
-        let converted_attrs: Vec<Attribute> = attrs
-            .into_iter()
-            .map(|a| Attribute {
-                name: adjusted_attribute_name(a.name),
-                value: a.value.to_string(),
-            })
-            .collect();
+        let converted_attrs: Vec<Attribute> = if attrs.is_empty() {
+            Vec::new()
+        } else {
+            let mut out = Vec::with_capacity(attrs.len());
+            for a in attrs {
+                out.push(Attribute {
+                    name: adjusted_attribute_name(a.name),
+                    value: a.value.as_ref().to_owned(),
+                });
+            }
+            out
+        };
 
-        let id = self.new_node(NodeData::Element {
-            name: name.clone(),
+        let template_contents = if flags.template {
+            Some(self.new_node(NodeData::Document))
+        } else {
+            None
+        };
+
+        self.new_node(NodeData::Element {
+            name,
             attrs: converted_attrs,
-            template_contents: None,
+            template_contents,
             mathml_annotation_xml_integration_point: flags.mathml_annotation_xml_integration_point,
-        });
-
-        if flags.template {
-            let template_doc = self.new_node(NodeData::Document);
-            self.with_node_mut(id, |node| {
-                if let NodeData::Element { template_contents, .. } = &mut node.data {
-                    *template_contents = Some(template_doc);
-                }
-            });
-        }
-
-        id
+        })
     }
 
     fn create_comment(&self, text: StrTendril) -> NodeId {
         self.new_node(NodeData::Comment {
-            contents: text.to_string(),
+            contents: text.as_ref().to_owned(),
         })
     }
 
     fn create_pi(&self, target: StrTendril, data: StrTendril) -> NodeId {
         self.new_node(NodeData::ProcessingInstruction {
-            target: target.to_string(),
-            data: data.to_string(),
+            target: target.as_ref().to_owned(),
+            data: data.as_ref().to_owned(),
         })
     }
 
@@ -231,11 +239,30 @@ impl TreeSink for DomTree {
             NodeOrText::AppendNode(node_id) => {
                 // Chromium flattens further parser insertions at this depth
                 // without changing the tree builder's open-elements stack.
-                let (insertion_parent, depth) = self.parser_insertion_parent(*parent);
-                self.append_child(insertion_parent, node_id);
-                let cache = depth.filter(|_| {
-                    self.with_node(node_id, |node| node.parent).flatten() == Some(insertion_parent)
-                }).map(|depth| (insertion_parent, depth, node_id, depth + 1));
+                let cached = self.parser_depth_cache.get().and_then(
+                    |(previous_parent, parent_depth, previous_child, child_depth)| {
+                        let depth = if *parent == previous_parent {
+                            Some(parent_depth)
+                        } else if *parent == previous_child {
+                            Some(child_depth)
+                        } else {
+                            None
+                        }?;
+                        (depth <= MAX_PARSER_DEPTH).then_some((*parent, Some(depth)))
+                    },
+                );
+                let (insertion_parent, depth, attached) = if let Some((ins, depth)) = cached {
+                    let attached = self.append_child_checked(ins, node_id);
+                    (ins, depth, attached)
+                } else {
+                    let mut inner = self.borrow_inner_mut_raw();
+                    let (ins, depth) = Self::parser_insertion_parent_inner(&inner, *parent);
+                    let attached = self.append_child_with_inner(&mut inner, ins, node_id);
+                    (ins, depth, attached)
+                };
+                let cache = depth
+                    .filter(|_| attached)
+                    .map(|depth| (insertion_parent, depth, node_id, depth + 1));
                 self.parser_depth_cache.set(cache);
             }
             NodeOrText::AppendText(text) => {
@@ -271,9 +298,9 @@ impl TreeSink for DomTree {
         system_id: StrTendril,
     ) {
         let doctype = self.new_node(NodeData::Doctype {
-            name: name.to_string(),
-            public_id: public_id.to_string(),
-            system_id: system_id.to_string(),
+            name: name.as_ref().to_owned(),
+            public_id: public_id.as_ref().to_owned(),
+            system_id: system_id.as_ref().to_owned(),
         });
         let doc = self.document();
         self.append_child(doc, doctype);
@@ -288,7 +315,7 @@ impl TreeSink for DomTree {
                     if !dominated {
                         existing.push(Attribute {
                             name,
-                            value: attr.value.to_string(),
+                            value: attr.value.as_ref().to_owned(),
                         });
                     }
                 }
@@ -416,6 +443,10 @@ impl TreeSink for DomTree {
     }
 }
 
+fn estimated_node_capacity(html: &str) -> usize {
+    (html.len() / 24).clamp(8, 131_072)
+}
+
 pub fn parse_html(html: &str) -> DomTree {
     if html.len() >= 1024 {
         if let Some(tree) = DomTree::try_parse_simple_document(html) {
@@ -429,7 +460,7 @@ pub(crate) fn parse_html_standard(html: &str) -> DomTree {
     use html5ever::tendril::TendrilSink;
     use html5ever::{parse_document, ParseOpts};
 
-    let tree = DomTree::new();
+    let tree = DomTree::with_capacity(estimated_node_capacity(html));
     tree.set_allow_declarative_shadow_roots(true);
     parse_document(tree, ParseOpts::default()).one(html)
 }
@@ -437,7 +468,7 @@ pub(crate) fn parse_html_standard(html: &str) -> DomTree {
 /// Parse an iframe srcdoc with its standards-mode and scripting rules.
 pub fn parse_srcdoc(html: &str, scripting_enabled: bool) -> DomTree {
     use html5ever::tendril::TendrilSink;
-    let tree = DomTree::new();
+    let tree = DomTree::with_capacity(estimated_node_capacity(html));
     tree.set_allow_declarative_shadow_roots(true);
     let mut opts = html5ever::ParseOpts::default();
     opts.tree_builder.iframe_srcdoc = true;
@@ -459,13 +490,12 @@ pub fn parse_fragment(html: &str) -> DomTree {
 pub fn parse_fragment_with_context(html: &str, context_name: QualName) -> DomTree {
     use html5ever::tendril::TendrilSink;
     use html5ever::{parse_fragment, ParseOpts};
-    let tree = DomTree::new();
+    let tree = DomTree::with_capacity(estimated_node_capacity(html));
     // Obscura's fragment parser backs innerHTML in a scripting-enabled
     // document. html5ever 0.39 makes that context flag explicit; keeping it
     // true preserves browser parsing for context-sensitive content such as
     // <noscript>.
-    parse_fragment(tree, ParseOpts::default(), context_name, vec![], true)
-        .one(html)
+    parse_fragment(tree, ParseOpts::default(), context_name, vec![], true).one(html)
 }
 
 #[cfg(test)]

@@ -1,3 +1,6 @@
+use std::hash::{Hash, Hasher};
+use std::sync::Arc;
+
 use cssparser::{CowRcStr, ToCss};
 use html5ever::{LocalName, Namespace};
 use precomputed_hash::PrecomputedHash;
@@ -12,7 +15,38 @@ use selectors::parser::{self, ParseRelative, SelectorParseErrorKind};
 use selectors::visitor::SelectorVisitor;
 use selectors::{Element, OpaqueElement, SelectorList};
 
-use crate::tree::{DomTree, Node, NodeData, NodeId};
+use crate::tree::{DomTree, DomTreeInner, FxHashMap, Node, NodeData, NodeId};
+
+#[inline]
+fn djb2_hash(bytes: &[u8]) -> u32 {
+    let mut h: u32 = 5381;
+    for &b in bytes {
+        h = h.wrapping_mul(33).wrapping_add(b as u32);
+    }
+    h
+}
+
+#[inline]
+fn is_ascii_html_whitespace(b: u8) -> bool {
+    matches!(b, b' ' | b'\t' | b'\n' | b'\x0C' | b'\r')
+}
+
+/// Fast HTML class-list token match over ASCII whitespace without UTF-8 char
+/// decoding or intermediate allocations.
+#[inline]
+fn class_attr_contains(class_attr: &str, target: &[u8], case_sensitivity: CaseSensitivity) -> bool {
+    let bytes = class_attr.as_bytes();
+    let tlen = target.len();
+    if tlen == 0 || bytes.len() < tlen {
+        return false;
+    }
+    if bytes.len() == tlen {
+        return case_sensitivity.eq(bytes, target);
+    }
+    bytes
+        .split(|&b| b <= b' ' && is_ascii_html_whitespace(b))
+        .any(|tok| tok.len() == tlen && case_sensitivity.eq(tok, target))
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ObscuraSelector;
@@ -30,40 +64,72 @@ impl parser::SelectorImpl for ObscuraSelector {
     type PseudoElement = PseudoElement;
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub struct CssString(pub String);
+#[derive(Debug, Clone)]
+pub struct CssString {
+    value: String,
+    hash: u32,
+}
+
+impl CssString {
+    #[inline]
+    pub fn as_str(&self) -> &str {
+        &self.value
+    }
+}
+
+impl PartialEq for CssString {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        self.hash == other.hash && self.value == other.value
+    }
+}
+
+impl Eq for CssString {}
+
+impl Hash for CssString {
+    #[inline]
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.value.hash(state);
+    }
+}
 
 impl<'a> From<&'a str> for CssString {
+    #[inline]
     fn from(s: &'a str) -> Self {
-        CssString(s.to_string())
+        CssString {
+            value: s.to_owned(),
+            hash: djb2_hash(s.as_bytes()),
+        }
     }
 }
 
 impl AsRef<str> for CssString {
+    #[inline]
     fn as_ref(&self) -> &str {
-        &self.0
+        &self.value
     }
 }
 
 impl ToCss for CssString {
     fn to_css<W: std::fmt::Write>(&self, dest: &mut W) -> std::fmt::Result {
-        cssparser::serialize_string(&self.0, dest)
+        cssparser::serialize_string(&self.value, dest)
     }
 }
 
 impl PrecomputedHash for CssString {
+    #[inline]
     fn precomputed_hash(&self) -> u32 {
-        let mut h: u32 = 5381;
-        for b in self.0.as_bytes() {
-            h = h.wrapping_mul(33).wrapping_add(*b as u32);
-        }
-        h
+        self.hash
     }
 }
 
 impl Default for CssString {
+    #[inline]
     fn default() -> Self {
-        CssString(String::new())
+        CssString {
+            value: String::new(),
+            hash: 5381,
+        }
     }
 }
 
@@ -287,14 +353,6 @@ impl<'a> DomElement<'a> {
             .with_node(self.node_id, |n| n.get_attribute(name).is_some())
             .unwrap_or(false)
     }
-}
-
-fn node_has_class(node: &Node, class: &CssString, case_sensitivity: CaseSensitivity) -> bool {
-    node.get_attribute("class").is_some_and(|classes| {
-        classes
-            .split_whitespace()
-            .any(|value| case_sensitivity.eq(value.as_bytes(), class.0.as_bytes()))
-    })
 }
 
 fn node_has_attr_in_no_namespace(node: &Node, local_name: &CssLocalName) -> bool {
@@ -558,8 +616,8 @@ impl<'a> Element for DomElement<'a> {
     fn has_id(&self, id: &CssString, case_sensitivity: CaseSensitivity) -> bool {
         self.tree
             .with_node(self.node_id, |n| {
-                n.get_attribute("id")
-                    .map(|value| case_sensitivity.eq(value.as_bytes(), id.0.as_bytes()))
+                n.get_local_attr(&local_name!("id"))
+                    .map(|value| case_sensitivity.eq(value.as_bytes(), id.as_str().as_bytes()))
                     .unwrap_or(false)
             })
             .unwrap_or(false)
@@ -567,7 +625,13 @@ impl<'a> Element for DomElement<'a> {
 
     fn has_class(&self, name: &CssString, case_sensitivity: CaseSensitivity) -> bool {
         self.tree
-            .with_node(self.node_id, |node| node_has_class(node, name, case_sensitivity))
+            .with_node(self.node_id, |n| {
+                n.get_local_attr(&local_name!("class"))
+                    .map(|class_attr| {
+                        class_attr_contains(class_attr, name.as_str().as_bytes(), case_sensitivity)
+                    })
+                    .unwrap_or(false)
+            })
             .unwrap_or(false)
     }
 
@@ -634,7 +698,871 @@ impl<'a> Element for DomElement<'a> {
     }
 }
 
-// Thread-local LRU cache of parsed selectors. Without this every
+/// Zero-RefCell-borrow element wrapper holding a direct reference to
+/// `DomTreeInner` for the duration of a read-only selector query or cascade
+/// match.
+#[derive(Clone, Copy)]
+struct BorrowedDomElement<'a> {
+    tree: &'a DomTree,
+    inner: &'a DomTreeInner,
+    node_id: NodeId,
+}
+
+impl<'a> BorrowedDomElement<'a> {
+    #[inline]
+    fn new(tree: &'a DomTree, inner: &'a DomTreeInner, node_id: NodeId) -> Self {
+        Self {
+            tree,
+            inner,
+            node_id,
+        }
+    }
+
+    #[inline]
+    fn node(&self) -> Option<&'a Node> {
+        self.inner.nodes.get(self.node_id.index())?.as_ref()
+    }
+
+    #[inline]
+    fn is_form_control(&self) -> bool {
+        self.node()
+            .and_then(Node::as_element)
+            .is_some_and(|name| {
+                name.local == local_name!("input")
+                    || name.local == local_name!("button")
+                    || name.local == local_name!("select")
+                    || name.local == local_name!("textarea")
+                    || name.local == local_name!("optgroup")
+                    || name.local == local_name!("option")
+                    || name.local == local_name!("fieldset")
+            })
+    }
+
+    #[inline]
+    fn has_local_attr(&self, local: &LocalName) -> bool {
+        self.node()
+            .is_some_and(|n| n.get_local_attr(local).is_some())
+    }
+}
+
+impl<'a> std::fmt::Debug for BorrowedDomElement<'a> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "BorrowedDomElement({:?})", self.node_id)
+    }
+}
+
+impl<'a> PartialEq for BorrowedDomElement<'a> {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        self.node_id == other.node_id
+    }
+}
+
+impl<'a> Eq for BorrowedDomElement<'a> {}
+
+impl<'a> Element for BorrowedDomElement<'a> {
+    type Impl = ObscuraSelector;
+
+    #[inline]
+    fn opaque(&self) -> OpaqueElement {
+        match self.inner.nodes.get(self.node_id.index()) {
+            Some(slot) => OpaqueElement::new(slot),
+            None => OpaqueElement::new(self),
+        }
+    }
+
+    #[inline]
+    fn parent_element(&self) -> Option<Self> {
+        let parent_id = self.node()?.parent?;
+        let parent = self.inner.nodes.get(parent_id.index())?.as_ref()?;
+        if parent.is_element() {
+            Some(Self::new(self.tree, self.inner, parent_id))
+        } else {
+            None
+        }
+    }
+
+    #[inline]
+    fn parent_node_is_shadow_root(&self) -> bool {
+        if self.inner.shadow_roots.is_empty() {
+            return false;
+        }
+        self.node()
+            .and_then(|n| n.parent)
+            .is_some_and(|parent| self.inner.shadow_roots.contains_key(&parent))
+    }
+
+    fn containing_shadow_host(&self) -> Option<Self> {
+        if self.inner.shadow_roots.is_empty() {
+            return None;
+        }
+        let mut current = self.node_id;
+        for _ in 0..=self.inner.nodes.len() {
+            let current_node = self.inner.nodes.get(current.index())?.as_ref()?;
+            match current_node.parent {
+                Some(parent) => current = parent,
+                None => {
+                    let host = self.inner.shadow_roots.get(&current)?.host;
+                    return Some(Self::new(self.tree, self.inner, host));
+                }
+            }
+        }
+        None
+    }
+
+    #[inline]
+    fn pseudo_element_originating_element(&self) -> Option<Self> {
+        None
+    }
+
+    #[inline]
+    fn is_pseudo_element(&self) -> bool {
+        false
+    }
+
+    #[inline]
+    fn prev_sibling_element(&self) -> Option<Self> {
+        let mut current = self.node()?.prev_sibling;
+        while let Some(sibling_id) = current {
+            let sibling = self.inner.nodes.get(sibling_id.index())?.as_ref()?;
+            if sibling.is_element() {
+                return Some(Self::new(self.tree, self.inner, sibling_id));
+            }
+            current = sibling.prev_sibling;
+        }
+        None
+    }
+
+    #[inline]
+    fn next_sibling_element(&self) -> Option<Self> {
+        let mut current = self.node()?.next_sibling;
+        while let Some(sibling_id) = current {
+            let sibling = self.inner.nodes.get(sibling_id.index())?.as_ref()?;
+            if sibling.is_element() {
+                return Some(Self::new(self.tree, self.inner, sibling_id));
+            }
+            current = sibling.next_sibling;
+        }
+        None
+    }
+
+    #[inline]
+    fn first_element_child(&self) -> Option<Self> {
+        let mut current = self.node()?.first_child;
+        while let Some(child_id) = current {
+            let child = self.inner.nodes.get(child_id.index())?.as_ref()?;
+            if child.is_element() {
+                return Some(Self::new(self.tree, self.inner, child_id));
+            }
+            current = child.next_sibling;
+        }
+        None
+    }
+
+    #[inline]
+    fn is_html_element_in_html_document(&self) -> bool {
+        self.node()
+            .and_then(Node::as_element)
+            .is_some_and(|name| name.ns == ns!(html))
+    }
+
+    #[inline]
+    fn has_local_name(&self, local_name: &CssLocalName) -> bool {
+        self.node()
+            .and_then(Node::as_element)
+            .is_some_and(|name| name.local == local_name.0)
+    }
+
+    #[inline]
+    fn has_namespace(&self, ns: &CssNamespace) -> bool {
+        self.node()
+            .and_then(Node::as_element)
+            .is_some_and(|name| name.ns == ns.0)
+    }
+
+    #[inline]
+    fn is_same_type(&self, other: &Self) -> bool {
+        match (
+            self.node().and_then(Node::as_element),
+            other.node().and_then(Node::as_element),
+        ) {
+            (Some(a), Some(b)) => a.local == b.local && a.ns == b.ns,
+            _ => false,
+        }
+    }
+
+    #[inline]
+    fn attr_matches(
+        &self,
+        ns: &NamespaceConstraint<&CssNamespace>,
+        local_name: &CssLocalName,
+        operation: &AttrSelectorOperation<&CssString>,
+    ) -> bool {
+        let Some(attrs) = self.node().and_then(Node::attrs) else {
+            return false;
+        };
+        attrs.iter().any(|attr| {
+            if attr.name.local != local_name.0 {
+                return false;
+            }
+            let ns_match = match ns {
+                NamespaceConstraint::Any => true,
+                NamespaceConstraint::Specific(expected_ns) => attr.name.ns == expected_ns.0,
+            };
+            ns_match && operation.eval_str(&attr.value)
+        })
+    }
+
+    #[inline]
+    fn has_attr_in_no_namespace(&self, local_name: &CssLocalName) -> bool {
+        let Some(attrs) = self.node().and_then(Node::attrs) else {
+            return false;
+        };
+        attrs
+            .iter()
+            .any(|a| a.name.local == local_name.0 && a.name.ns == html5ever::ns!())
+    }
+
+    #[inline]
+    fn match_non_ts_pseudo_class(
+        &self,
+        pc: &PseudoClass,
+        _context: &mut MatchingContext<'_, Self::Impl>,
+    ) -> bool {
+        match pc {
+            PseudoClass::Link => self.is_link(),
+            PseudoClass::Visited => false,
+            PseudoClass::Enabled => {
+                self.is_form_control() && !self.has_local_attr(&local_name!("disabled"))
+            }
+            PseudoClass::Disabled => {
+                self.is_form_control() && self.has_local_attr(&local_name!("disabled"))
+            }
+            PseudoClass::Checked => {
+                let live = if self.inner.form_controls.is_empty() {
+                    None
+                } else {
+                    self.inner
+                        .form_controls
+                        .get(&self.node_id)
+                        .and_then(|c| c.checked)
+                };
+                live.unwrap_or_else(|| {
+                    self.has_local_attr(&local_name!("checked"))
+                        || self.has_local_attr(&local_name!("selected"))
+                })
+            }
+            PseudoClass::Hover => {
+                let mut current = self.inner.hovered;
+                while let Some(id) = current {
+                    if id == self.node_id {
+                        return true;
+                    }
+                    current = self
+                        .inner
+                        .nodes
+                        .get(id.index())
+                        .and_then(Option::as_ref)
+                        .and_then(|n| n.parent);
+                }
+                false
+            }
+            PseudoClass::Focus => {
+                self.inner.focused == Some(self.node_id)
+                    && self.node().is_some_and(|n| n.connected)
+            }
+            PseudoClass::Active
+            | PseudoClass::FocusVisible
+            | PseudoClass::FocusWithin => false,
+        }
+    }
+
+    #[inline]
+    fn match_pseudo_element(
+        &self,
+        _pe: &PseudoElement,
+        _context: &mut MatchingContext<'_, Self::Impl>,
+    ) -> bool {
+        false
+    }
+
+    #[inline]
+    fn apply_selector_flags(&self, _flags: ElementSelectorFlags) {}
+
+    #[inline]
+    fn is_link(&self) -> bool {
+        self.node().is_some_and(|n| {
+            n.as_element().is_some_and(|name| {
+                (name.local == local_name!("a")
+                    || name.local == local_name!("area")
+                    || name.local == local_name!("link"))
+                    && n.get_local_attr(&local_name!("href")).is_some()
+            })
+        })
+    }
+
+    #[inline]
+    fn is_html_slot_element(&self) -> bool {
+        self.node()
+            .and_then(Node::as_element)
+            .is_some_and(|name| name.ns == ns!(html) && name.local == local_name!("slot"))
+    }
+
+    #[inline]
+    fn assigned_slot(&self) -> Option<Self> {
+        if self.inner.shadow_roots_by_host.is_empty() {
+            return None;
+        }
+        self.tree
+            .assigned_slot(self.node_id)
+            .map(|node_id| Self::new(self.tree, self.inner, node_id))
+    }
+
+    #[inline]
+    fn has_id(&self, id: &CssString, case_sensitivity: CaseSensitivity) -> bool {
+        self.node()
+            .and_then(|n| n.get_local_attr(&local_name!("id")))
+            .is_some_and(|value| case_sensitivity.eq(value.as_bytes(), id.as_str().as_bytes()))
+    }
+
+    #[inline]
+    fn has_class(&self, name: &CssString, case_sensitivity: CaseSensitivity) -> bool {
+        self.node()
+            .and_then(|n| n.get_local_attr(&local_name!("class")))
+            .is_some_and(|class_attr| {
+                class_attr_contains(class_attr, name.as_str().as_bytes(), case_sensitivity)
+            })
+    }
+
+    #[inline]
+    fn has_custom_state(&self, _name: &CssString) -> bool {
+        false
+    }
+
+    #[inline]
+    fn imported_part(&self, _name: &CssString) -> Option<CssString> {
+        None
+    }
+
+    #[inline]
+    fn is_part(&self, _name: &CssString) -> bool {
+        false
+    }
+
+    fn is_empty(&self) -> bool {
+        let Some(node) = self.node() else {
+            return true;
+        };
+        let mut child = node.first_child;
+        while let Some(child_id) = child {
+            let Some(child_node) = self.inner.nodes.get(child_id.index()).and_then(Option::as_ref)
+            else {
+                break;
+            };
+            match &child_node.data {
+                NodeData::Element { .. } => return false,
+                NodeData::Text { contents } if !contents.is_empty() => return false,
+                _ => {}
+            }
+            child = child_node.next_sibling;
+        }
+        true
+    }
+
+    #[inline]
+    fn is_root(&self) -> bool {
+        self.node()
+            .and_then(|n| n.parent)
+            .is_some_and(|parent_id| {
+                (self.inner.shadow_roots.is_empty()
+                    || !self.inner.shadow_roots.contains_key(&parent_id))
+                    && self
+                        .inner
+                        .nodes
+                        .get(parent_id.index())
+                        .and_then(Option::as_ref)
+                        .is_some_and(Node::is_document)
+            })
+    }
+
+    #[inline]
+    fn ignores_nth_child_selectors(&self) -> bool {
+        false
+    }
+
+    #[inline]
+    fn add_element_unique_hashes(&self, _filter: &mut BloomFilter) -> bool {
+        false
+    }
+}
+
+/// Precomputed tag-presence requirement for a parsed `SelectorList`:
+/// `None` means at least one selector in the list has no subject type selector,
+/// so any element could match. `Some(hashes)` holds `(name_hash, lower_hash)`
+/// pairs; if none of those hashes exist in `DomTreeInner::element_name_hashes`,
+/// no element in the tree can match.
+type SubjectTagHashes = Option<Box<[(u32, u32)]>>;
+
+enum FastAttrOp {
+    Exists,
+    Exact(String, CaseSensitivity),
+    Prefix(String, CaseSensitivity),
+    Suffix(String, CaseSensitivity),
+    Substring(String, CaseSensitivity),
+}
+
+struct FastAttrCheck {
+    orig: LocalName,
+    lower: LocalName,
+    op: FastAttrOp,
+}
+
+impl FastAttrCheck {
+    #[inline]
+    fn matches(&self, is_html: bool, attrs: &[crate::tree::Attribute]) -> bool {
+        let expected = if is_html { &self.lower } else { &self.orig };
+        for a in attrs {
+            if a.name.local == *expected && a.name.ns == html5ever::ns!() {
+                let matched = match &self.op {
+                    FastAttrOp::Exists => true,
+                    FastAttrOp::Exact(val, cs) => (*cs).eq(a.value.as_bytes(), val.as_bytes()),
+                    FastAttrOp::Prefix(val, cs) => {
+                        !val.is_empty()
+                            && a.value.len() >= val.len()
+                            && (*cs).eq(&a.value.as_bytes()[..val.len()], val.as_bytes())
+                    }
+                    FastAttrOp::Suffix(val, cs) => {
+                        !val.is_empty()
+                            && a.value.len() >= val.len()
+                            && (*cs).eq(
+                                &a.value.as_bytes()[a.value.len() - val.len()..],
+                                val.as_bytes(),
+                            )
+                    }
+                    FastAttrOp::Substring(val, cs) => {
+                        !val.is_empty() && (*cs).contains(&a.value, val)
+                    }
+                };
+                if matched {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+}
+
+/// Conjunctive rightmost-compound filter for a single-selector list. Every
+/// present field MUST match an element for the full selector to have any chance
+/// of matching.
+struct SubjectPreFilter {
+    local: Option<(LocalName, LocalName)>,
+    id: Option<CssString>,
+    classes: Box<[CssString]>,
+    attr: Option<FastAttrCheck>,
+}
+
+impl SubjectPreFilter {
+    #[inline]
+    fn matches(&self, node: &Node, case_sensitivity: CaseSensitivity) -> bool {
+        let NodeData::Element { name, attrs, .. } = &node.data else {
+            return false;
+        };
+        let is_html = name.ns == ns!(html);
+        if let Some((orig, lower)) = &self.local {
+            let expected = if is_html { lower } else { orig };
+            if name.local != *expected {
+                return false;
+            }
+        }
+        if let Some(id) = &self.id {
+            let found = attrs.iter().any(|a| {
+                a.name.prefix.is_none()
+                    && a.name.local == local_name!("id")
+                    && case_sensitivity.eq(a.value.as_bytes(), id.as_str().as_bytes())
+            });
+            if !found {
+                return false;
+            }
+        }
+        if let Some(attr) = &self.attr {
+            if !attr.matches(is_html, attrs) {
+                return false;
+            }
+        }
+        if !self.classes.is_empty() {
+            let Some(class_attr) = attrs.iter().find_map(|a| {
+                if a.name.prefix.is_none() && a.name.local == local_name!("class") {
+                    Some(a.value.as_str())
+                } else {
+                    None
+                }
+            }) else {
+                return false;
+            };
+            for cls in self.classes.iter() {
+                if !class_attr_contains(class_attr, cls.as_str().as_bytes(), case_sensitivity) {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+}
+
+enum FastSelector {
+    /// Single bare tag selector (`div`, `li`, `body`).
+    Tag { orig: LocalName, lower: LocalName },
+    /// Comma-separated list of bare tag selectors (`header, footer, nav`).
+    TagList(Box<[(LocalName, LocalName)]>),
+    /// Single bare class selector (`.card`).
+    Class(CssString),
+    /// Single bare id selector (`#main`).
+    Id(CssString),
+    /// Single tag + class selector (`li.card-item`).
+    TagClass {
+        orig: LocalName,
+        lower: LocalName,
+        class: CssString,
+    },
+    /// Single bare attribute selector (`[href]`, `[aria-label^="Book"]`).
+    Attr(FastAttrCheck),
+    /// Single tag + attribute selector (`button[data-testid^="book-"]`).
+    TagAttr {
+        orig: LocalName,
+        lower: LocalName,
+        attr: FastAttrCheck,
+    },
+    /// General selector list with optional single-selector subject pre-filter.
+    General(Option<SubjectPreFilter>),
+}
+
+struct CachedSelector {
+    list: SelectorList<ObscuraSelector>,
+    subject_tag_hashes: SubjectTagHashes,
+    fast: FastSelector,
+}
+
+impl CachedSelector {
+    fn from_list(list: SelectorList<ObscuraSelector>) -> Self {
+        let subject_tag_hashes = compute_subject_tag_hashes(&list);
+        let fast = classify_fast_selector(&list);
+        Self {
+            list,
+            subject_tag_hashes,
+            fast,
+        }
+    }
+
+    #[inline]
+    fn may_match_in(&self, inner: &DomTreeInner) -> bool {
+        let Some(hashes) = &self.subject_tag_hashes else {
+            return true;
+        };
+        hashes.iter().any(|&(orig, lower)| {
+            inner.element_name_hashes.contains(&orig) || inner.element_name_hashes.contains(&lower)
+        })
+    }
+}
+
+fn compute_subject_tag_hashes(list: &SelectorList<ObscuraSelector>) -> SubjectTagHashes {
+    let mut hashes = Vec::new();
+    for selector in list.slice() {
+        let mut found = false;
+        for component in selector.iter() {
+            if let parser::Component::LocalName(local) = component {
+                found = true;
+                let pair = (
+                    local.name.0.precomputed_hash(),
+                    local.lower_name.0.precomputed_hash(),
+                );
+                if !hashes.contains(&pair) {
+                    hashes.push(pair);
+                }
+            }
+        }
+        if !found {
+            return None;
+        }
+    }
+    Some(hashes.into_boxed_slice())
+}
+
+/// Extract a single bare tag from `selector` if it consists solely of one
+/// `Component::LocalName`.
+fn single_bare_tag(selector: &parser::Selector<ObscuraSelector>) -> Option<(LocalName, LocalName)> {
+    let mut iter = selector.iter_raw_match_order();
+    match (iter.next(), iter.next()) {
+        (Some(parser::Component::LocalName(local)), None) => {
+            Some((local.name.0.clone(), local.lower_name.0.clone()))
+        }
+        _ => None,
+    }
+}
+
+fn classify_fast_selector(list: &SelectorList<ObscuraSelector>) -> FastSelector {
+    use parser::Component;
+    use selectors::attr::{AttrSelectorOperator, ParsedCaseSensitivity};
+    let slice = list.slice();
+    if slice.is_empty() {
+        return FastSelector::General(None);
+    }
+
+    if slice.len() > 1 {
+        let mut tags = Vec::with_capacity(slice.len());
+        for sel in slice {
+            let Some(pair) = single_bare_tag(sel) else {
+                return FastSelector::General(None);
+            };
+            tags.push(pair);
+        }
+        return FastSelector::TagList(tags.into_boxed_slice());
+    }
+
+    let sel = &slice[0];
+    let mut local: Option<(LocalName, LocalName)> = None;
+    let mut id: Option<CssString> = None;
+    let mut classes: Vec<CssString> = Vec::new();
+    let mut attr: Option<FastAttrCheck> = None;
+    let mut simple_only = true;
+    let mut hit_combinator = false;
+    let mut unsupported_for_prefilter = false;
+
+    for comp in sel.iter_raw_match_order() {
+        match comp {
+            Component::Combinator(_) => {
+                hit_combinator = true;
+                simple_only = false;
+                break;
+            }
+            Component::LocalName(l) => {
+                if local.is_some() {
+                    simple_only = false;
+                } else {
+                    local = Some((l.name.0.clone(), l.lower_name.0.clone()));
+                }
+            }
+            Component::ID(v) => {
+                if id.is_some() {
+                    simple_only = false;
+                } else {
+                    id = Some(v.clone());
+                }
+            }
+            Component::Class(v) => {
+                classes.push(v.clone());
+            }
+            Component::AttributeInNoNamespaceExists {
+                local_name,
+                local_name_lower,
+            } => {
+                if attr.is_some() {
+                    simple_only = false;
+                } else {
+                    attr = Some(FastAttrCheck {
+                        orig: local_name.0.clone(),
+                        lower: local_name_lower.0.clone(),
+                        op: FastAttrOp::Exists,
+                    });
+                }
+            }
+            Component::AttributeInNoNamespace {
+                local_name,
+                operator,
+                value,
+                case_sensitivity,
+                ..
+            } => {
+                if attr.is_some() {
+                    simple_only = false;
+                } else {
+                    let cs = match case_sensitivity {
+                        ParsedCaseSensitivity::CaseSensitive
+                        | ParsedCaseSensitivity::ExplicitCaseSensitive => {
+                            Some(CaseSensitivity::CaseSensitive)
+                        }
+                        ParsedCaseSensitivity::AsciiCaseInsensitive => {
+                            Some(CaseSensitivity::AsciiCaseInsensitive)
+                        }
+                        // HTML-dependent case-insensitivity varies by document type;
+                        // keep existence check for pre-filtering and let `selectors` decide.
+                        ParsedCaseSensitivity::AsciiCaseInsensitiveIfInHtmlElementInHtmlDocument => {
+                            None
+                        }
+                    };
+                    let op = match (operator, cs) {
+                        (AttrSelectorOperator::Equal, Some(cs)) => {
+                            Some(FastAttrOp::Exact(value.as_str().to_owned(), cs))
+                        }
+                        (AttrSelectorOperator::Prefix, Some(cs)) => {
+                            Some(FastAttrOp::Prefix(value.as_str().to_owned(), cs))
+                        }
+                        (AttrSelectorOperator::Suffix, Some(cs)) => {
+                            Some(FastAttrOp::Suffix(value.as_str().to_owned(), cs))
+                        }
+                        (AttrSelectorOperator::Substring, Some(cs)) => {
+                            Some(FastAttrOp::Substring(value.as_str().to_owned(), cs))
+                        }
+                        _ => None,
+                    };
+                    if let Some(op) = op {
+                        attr = Some(FastAttrCheck {
+                            orig: local_name.0.clone(),
+                            lower: local_name.0.clone(),
+                            op,
+                        });
+                    } else {
+                        simple_only = false;
+                        attr = Some(FastAttrCheck {
+                            orig: local_name.0.clone(),
+                            lower: local_name.0.clone(),
+                            op: FastAttrOp::Exists,
+                        });
+                    }
+                }
+            }
+            Component::PseudoElement(_) | Component::Slotted(_) | Component::Host(_) => {
+                simple_only = false;
+                unsupported_for_prefilter = true;
+                break;
+            }
+            _ => {
+                simple_only = false;
+            }
+        }
+    }
+
+    if simple_only && !hit_combinator {
+        match (local.as_ref(), id.as_ref(), classes.len(), attr.is_some()) {
+            (Some((orig, lower)), None, 0, false) => {
+                return FastSelector::Tag {
+                    orig: orig.clone(),
+                    lower: lower.clone(),
+                };
+            }
+            (None, None, 1, false) => {
+                return FastSelector::Class(classes.swap_remove(0));
+            }
+            (None, Some(id_str), 0, false) => {
+                return FastSelector::Id(id_str.clone());
+            }
+            (Some((orig, lower)), None, 1, false) => {
+                return FastSelector::TagClass {
+                    orig: orig.clone(),
+                    lower: lower.clone(),
+                    class: classes.swap_remove(0),
+                };
+            }
+            (None, None, 0, true) => {
+                if let Some(attr) = attr {
+                    return FastSelector::Attr(attr);
+                }
+            }
+            (Some((orig, lower)), None, 0, true) => {
+                if let Some(attr) = attr {
+                    return FastSelector::TagAttr {
+                        orig: orig.clone(),
+                        lower: lower.clone(),
+                        attr,
+                    };
+                }
+            }
+            _ => {}
+        }
+    }
+
+    if unsupported_for_prefilter
+        || (local.is_none() && id.is_none() && classes.is_empty() && attr.is_none())
+    {
+        return FastSelector::General(None);
+    }
+
+    FastSelector::General(Some(SubjectPreFilter {
+        local,
+        id,
+        classes: classes.into_boxed_slice(),
+        attr,
+    }))
+}
+
+#[inline]
+fn node_matches_tag(node: &Node, orig: &LocalName, lower: &LocalName) -> bool {
+    let NodeData::Element { name, .. } = &node.data else {
+        return false;
+    };
+    if name.ns == ns!(html) {
+        name.local == *lower
+    } else {
+        name.local == *orig
+    }
+}
+
+/// Preorder walk over all descendant elements of `root` inside an already
+/// borrowed `DomTreeInner`, honoring the arena-size cycle backstop.
+/// Uses an inline stack array for typical tree depths (<= 32) to avoid heap
+/// allocation per query. Stops early if `visit` returns `false`.
+#[inline]
+fn walk_descendant_elements_inner(
+    inner: &DomTreeInner,
+    root: NodeId,
+    mut visit: impl FnMut(NodeId, &Node) -> bool,
+) {
+    let nodes = inner.nodes.as_slice();
+    let mut next = nodes
+        .get(root.index())
+        .and_then(Option::as_ref)
+        .and_then(|n| n.first_child);
+    let mut inline_stack = [NodeId(0); 32];
+    let mut inline_len = 0usize;
+    let mut overflow_stack: Vec<NodeId> = Vec::new();
+    let mut remaining = nodes.len();
+    while let Some(desc_id) = next {
+        if remaining == 0 {
+            eprintln!(
+                "obscura: descendants iterator cap hit at node {} - tree has a cycle",
+                root.index()
+            );
+            break;
+        }
+        remaining -= 1;
+        let Some(node) = nodes.get(desc_id.index()).and_then(Option::as_ref) else {
+            next = if !overflow_stack.is_empty() {
+                overflow_stack.pop()
+            } else if inline_len > 0 {
+                inline_len -= 1;
+                Some(inline_stack[inline_len])
+            } else {
+                None
+            };
+            continue;
+        };
+        if node.is_element() && !visit(desc_id, node) {
+            break;
+        }
+        if let Some(child) = node.first_child {
+            if let Some(sibling) = node.next_sibling {
+                if inline_len < inline_stack.len() && overflow_stack.is_empty() {
+                    inline_stack[inline_len] = sibling;
+                    inline_len += 1;
+                } else {
+                    overflow_stack.push(sibling);
+                }
+            }
+            next = Some(child);
+        } else if let Some(sibling) = node.next_sibling {
+            next = Some(sibling);
+        } else if !overflow_stack.is_empty() {
+            next = overflow_stack.pop();
+        } else if inline_len > 0 {
+            inline_len -= 1;
+            next = Some(inline_stack[inline_len]);
+        } else {
+            next = None;
+        }
+    }
+}
+
+// Thread-local bounded cache of parsed selectors. Without this every
 // querySelector / querySelectorAll re-parses the selector string;
 // for batch-heavy DOM access (agent scraping a table, framework
 // repeatedly polling for elements) the parse cost adds up to tens
@@ -642,8 +1570,8 @@ impl<'a> Element for DomElement<'a> {
 // selectors without unbounded memory growth.
 thread_local! {
     static SELECTOR_CACHE: std::cell::RefCell<
-        std::collections::HashMap<String, std::sync::Arc<SelectorList<ObscuraSelector>>>,
-    > = std::cell::RefCell::new(std::collections::HashMap::with_capacity(64));
+        FxHashMap<String, Arc<CachedSelector>>,
+    > = std::cell::RefCell::new(FxHashMap::with_capacity_and_hasher(64, Default::default()));
 }
 const SELECTOR_CACHE_CAP: usize = 256;
 
@@ -654,24 +1582,23 @@ fn parse_selector_uncached(selector: &str) -> Result<SelectorList<ObscuraSelecto
         .map_err(|e| format!("Failed to parse selector '{}': {:?}", selector, e))
 }
 
-pub fn parse_selector(selector: &str) -> Result<SelectorList<ObscuraSelector>, String> {
-    // Hot path: cached. Cold path: parse + insert.
-    if let Some(cached) = SELECTOR_CACHE.with(|c| c.borrow().get(selector).cloned()) {
-        return Ok((*cached).clone());
+fn parse_selector_cached(selector: &str) -> Result<Arc<CachedSelector>, String> {
+    if let Some(cached) = SELECTOR_CACHE.with(|c| c.borrow().get(selector).map(Arc::clone)) {
+        return Ok(cached);
     }
-    let parsed = parse_selector_uncached(selector)?;
-    let cached = std::sync::Arc::new(parsed.clone());
+    let parsed = Arc::new(CachedSelector::from_list(parse_selector_uncached(selector)?));
     SELECTOR_CACHE.with(|c| {
         let mut cache = c.borrow_mut();
-        // Crude eviction: if at cap, dump the whole table. A real LRU
-        // would be more memory-friendly but selectors are small and 256
-        // is comfortably above a single page's distinct-selector count.
         if cache.len() >= SELECTOR_CACHE_CAP {
             cache.clear();
         }
-        cache.insert(selector.to_string(), cached);
+        cache.insert(selector.to_owned(), Arc::clone(&parsed));
     });
     Ok(parsed)
+}
+
+pub fn parse_selector(selector: &str) -> Result<SelectorList<ObscuraSelector>, String> {
+    Ok(parse_selector_cached(selector)?.list.clone())
 }
 
 /// If `selector` is a bare ASCII id selector like `#main`, return the id (without
@@ -718,7 +1645,9 @@ impl DomTree {
                 match self.get_element_by_id(id) {
                     // querySelector matches strict descendants of root only, so the
                     // indexed element must have root among its ancestors.
-                    Some(nid) if self.ancestors(nid).contains(&root) => return Ok(Some(nid)),
+                    Some(nid) if nid != root && self.is_inclusive_ancestor(root, nid) => {
+                        return Ok(Some(nid));
+                    }
                     // Index miss or stale entry (detached node) — fall through to full scan.
                     // The id_index is best-effort: it only registers nodes at creation time
                     // and does not update on reparent, so it can point to a detached clone
@@ -727,117 +1656,158 @@ impl DomTree {
                 }
             }
         }
-        let selector_list = parse_selector(selector)?;
-        if !self.may_match_some_element(&selector_list) {
+        let cached = parse_selector_cached(selector)?;
+        let inner = self.borrow_inner();
+        if !cached.may_match_in(&inner) {
             return Ok(None);
         }
-        if let Some(mut matches) = self.simple_query_matches(root, &selector_list) {
-            return Ok(matches.next());
-        }
-        let mut caches = selectors::context::SelectorCaches::default();
-        let mut context = MatchingContext::new(
-            MatchingMode::Normal,
-            None,
-            &mut caches,
-            self.selector_quirks_mode(),
-            NeedsSelectorFlags::No,
-            MatchingForInvalidation::No,
-        );
-        // Element.querySelector() scopes :scope to the element on which it was
-        // called. Leaving this unset makes the selector crate use the document
-        // element, so `root.querySelector(':scope .nested .item')` can treat
-        // `root` itself as `.nested` and return direct children incorrectly.
-        if self.with_node(root, |node| node.is_element()).unwrap_or(false) {
-            context.scope_element = Some(DomElement::new(self, root).opaque());
-        }
-
-        for desc_id in self.descendants_iter(root) {
-            let is_element = self.with_node(desc_id, |n| n.is_element()).unwrap_or(false);
-            if is_element {
-                let element = DomElement::new(self, desc_id);
-                if selectors::matching::matches_selector_list(
-                    &selector_list,
-                    &element,
-                    &mut context,
-                ) {
-                    return Ok(Some(desc_id));
+        let case_sensitivity = if inner.quirks {
+            CaseSensitivity::AsciiCaseInsensitive
+        } else {
+            CaseSensitivity::CaseSensitive
+        };
+        let mut found = None;
+        match &cached.fast {
+            FastSelector::Tag { orig, lower } => {
+                walk_descendant_elements_inner(&inner, root, |id, node| {
+                    if node_matches_tag(node, orig, lower) {
+                        found = Some(id);
+                        return false;
+                    }
+                    true
+                });
+                return Ok(found);
+            }
+            FastSelector::TagList(tags) => {
+                walk_descendant_elements_inner(&inner, root, |id, node| {
+                    if tags
+                        .iter()
+                        .any(|(orig, lower)| node_matches_tag(node, orig, lower))
+                    {
+                        found = Some(id);
+                        return false;
+                    }
+                    true
+                });
+                return Ok(found);
+            }
+            FastSelector::Class(cls) => {
+                let target = cls.as_str().as_bytes();
+                walk_descendant_elements_inner(&inner, root, |id, node| {
+                    if node
+                        .get_local_attr(&local_name!("class"))
+                        .is_some_and(|attr| class_attr_contains(attr, target, case_sensitivity))
+                    {
+                        found = Some(id);
+                        return false;
+                    }
+                    true
+                });
+                return Ok(found);
+            }
+            FastSelector::Id(target_id) => {
+                let target = target_id.as_str().as_bytes();
+                walk_descendant_elements_inner(&inner, root, |id, node| {
+                    if node
+                        .get_local_attr(&local_name!("id"))
+                        .is_some_and(|val| case_sensitivity.eq(val.as_bytes(), target))
+                    {
+                        found = Some(id);
+                        return false;
+                    }
+                    true
+                });
+                return Ok(found);
+            }
+            FastSelector::TagClass { orig, lower, class } => {
+                let target = class.as_str().as_bytes();
+                walk_descendant_elements_inner(&inner, root, |id, node| {
+                    if node_matches_tag(node, orig, lower)
+                        && node
+                            .get_local_attr(&local_name!("class"))
+                            .is_some_and(|attr| class_attr_contains(attr, target, case_sensitivity))
+                    {
+                        found = Some(id);
+                        return false;
+                    }
+                    true
+                });
+                return Ok(found);
+            }
+            FastSelector::Attr(attr) => {
+                walk_descendant_elements_inner(&inner, root, |id, node| {
+                    if let NodeData::Element { name, attrs, .. } = &node.data {
+                        if attr.matches(name.ns == ns!(html), attrs) {
+                            found = Some(id);
+                            return false;
+                        }
+                    }
+                    true
+                });
+                return Ok(found);
+            }
+            FastSelector::TagAttr { orig, lower, attr } => {
+                walk_descendant_elements_inner(&inner, root, |id, node| {
+                    if let NodeData::Element { name, attrs, .. } = &node.data {
+                        let is_html = name.ns == ns!(html);
+                        let expected = if is_html { lower } else { orig };
+                        if name.local == *expected && attr.matches(is_html, attrs) {
+                            found = Some(id);
+                            return false;
+                        }
+                    }
+                    true
+                });
+                return Ok(found);
+            }
+            FastSelector::General(prefilter) => {
+                let quirks = if inner.quirks {
+                    QuirksMode::Quirks
+                } else {
+                    QuirksMode::NoQuirks
+                };
+                let mut caches = selectors::context::SelectorCaches::default();
+                let mut context = MatchingContext::new(
+                    MatchingMode::Normal,
+                    None,
+                    &mut caches,
+                    quirks,
+                    NeedsSelectorFlags::No,
+                    MatchingForInvalidation::No,
+                );
+                // Element.querySelector() scopes :scope to the element on which it was
+                // called. Leaving this unset makes the selector crate use the document
+                // element, so `root.querySelector(':scope .nested .item')` can treat
+                // `root` itself as `.nested` and return direct children incorrectly.
+                if inner
+                    .nodes
+                    .get(root.index())
+                    .and_then(Option::as_ref)
+                    .is_some_and(Node::is_element)
+                {
+                    context.scope_element =
+                        Some(BorrowedDomElement::new(self, &inner, root).opaque());
                 }
+                walk_descendant_elements_inner(&inner, root, |desc_id, node| {
+                    if let Some(pf) = prefilter {
+                        if !pf.matches(node, case_sensitivity) {
+                            return true;
+                        }
+                    }
+                    let element = BorrowedDomElement::new(self, &inner, desc_id);
+                    if selectors::matching::matches_selector_list(
+                        &cached.list,
+                        &element,
+                        &mut context,
+                    ) {
+                        found = Some(desc_id);
+                        return false;
+                    }
+                    true
+                });
             }
         }
-        Ok(None)
-    }
-
-    /// Match common compounds such as a[href] and .item.active using one
-    /// node borrow per candidate. Other selectors use the general matcher.
-    fn simple_query_matches<'a>(
-        &'a self,
-        root: NodeId,
-        list: &'a SelectorList<ObscuraSelector>,
-    ) -> Option<impl Iterator<Item = NodeId> + 'a> {
-        use parser::Component;
-
-        let [selector] = list.slice() else {
-            return None;
-        };
-        let components = selector.iter_raw_match_order().as_slice();
-        if components.is_empty()
-            || !components.iter().all(|component| {
-                matches!(
-                    component,
-                    Component::LocalName(_)
-                        | Component::Class(_)
-                        | Component::AttributeInNoNamespaceExists { .. }
-                )
-            })
-        {
-            return None;
-        }
-
-        let case_sensitivity = self.selector_quirks_mode().classes_and_ids_case_sensitivity();
-        Some(self.descendants_iter(root).filter(move |&id| {
-            self.with_node(id, |node| {
-                let Some(name) = node.as_element() else {
-                    return false;
-                };
-                let is_html = name.ns == ns!(html);
-                components.iter().all(|component| match component {
-                    Component::LocalName(local) => {
-                        let local = if is_html { &local.lower_name } else { &local.name };
-                        name.local == local.0
-                    }
-                    Component::Class(class) => node_has_class(node, class, case_sensitivity),
-                    Component::AttributeInNoNamespaceExists {
-                        local_name,
-                        local_name_lower,
-                    } => {
-                        let local = if is_html { local_name_lower } else { local_name };
-                        node_has_attr_in_no_namespace(node, local)
-                    }
-                    _ => unreachable!("simple query components are checked before traversal"),
-                })
-            })
-            .unwrap_or(false)
-        }))
-    }
-
-    /// Cheap rejection before a full scan. When every selector in the list
-    /// names the tag of its subject (`base[href]`, `ul > li.item`) and this
-    /// tree has never held an element with any of those tags, nothing can
-    /// match. A selector whose subject compound has no type selector (`.a`,
-    /// `*`, `div::before`) could match any element, so the scan must run.
-    fn may_match_some_element(&self, list: &SelectorList<ObscuraSelector>) -> bool {
-        list.slice().iter().any(|selector| {
-            let mut names = selector.iter().filter_map(|component| match component {
-                parser::Component::LocalName(local) => Some(local),
-                _ => None,
-            }).peekable();
-            // The engine compares against `lower_name` for HTML elements in an
-            // HTML document and `name` otherwise, so either spelling can match.
-            names.peek().is_none() || names.any(|local| {
-                self.may_contain_element_named(&local.name.0)
-                    || self.may_contain_element_named(&local.lower_name.0)
-            })
-        })
+        Ok(found)
     }
 
     // Map the document's quirks flag onto the selector crate's QuirksMode. In
@@ -855,38 +1825,136 @@ impl DomTree {
         root: NodeId,
         selector: &str,
     ) -> Result<Vec<NodeId>, String> {
-        let selector_list = parse_selector(selector)?;
-        if !self.may_match_some_element(&selector_list) {
+        let cached = parse_selector_cached(selector)?;
+        let inner = self.borrow_inner();
+        if !cached.may_match_in(&inner) {
             return Ok(Vec::new());
         }
-        if let Some(matches) = self.simple_query_matches(root, &selector_list) {
-            return Ok(matches.collect());
-        }
-        let mut caches = selectors::context::SelectorCaches::default();
-        let mut context = MatchingContext::new(
-            MatchingMode::Normal,
-            None,
-            &mut caches,
-            self.selector_quirks_mode(),
-            NeedsSelectorFlags::No,
-            MatchingForInvalidation::No,
-        );
-        if self.with_node(root, |node| node.is_element()).unwrap_or(false) {
-            context.scope_element = Some(DomElement::new(self, root).opaque());
-        }
+        let case_sensitivity = if inner.quirks {
+            CaseSensitivity::AsciiCaseInsensitive
+        } else {
+            CaseSensitivity::CaseSensitive
+        };
         let mut results = Vec::new();
-
-        for desc_id in self.descendants_iter(root) {
-            let is_element = self.with_node(desc_id, |n| n.is_element()).unwrap_or(false);
-            if is_element {
-                let element = DomElement::new(self, desc_id);
-                if selectors::matching::matches_selector_list(
-                    &selector_list,
-                    &element,
-                    &mut context,
-                ) {
-                    results.push(desc_id);
+        match &cached.fast {
+            FastSelector::Tag { orig, lower } => {
+                walk_descendant_elements_inner(&inner, root, |id, node| {
+                    if node_matches_tag(node, orig, lower) {
+                        results.push(id);
+                    }
+                    true
+                });
+            }
+            FastSelector::TagList(tags) => {
+                walk_descendant_elements_inner(&inner, root, |id, node| {
+                    if tags
+                        .iter()
+                        .any(|(orig, lower)| node_matches_tag(node, orig, lower))
+                    {
+                        results.push(id);
+                    }
+                    true
+                });
+            }
+            FastSelector::Class(cls) => {
+                let target = cls.as_str().as_bytes();
+                walk_descendant_elements_inner(&inner, root, |id, node| {
+                    if node
+                        .get_local_attr(&local_name!("class"))
+                        .is_some_and(|attr| class_attr_contains(attr, target, case_sensitivity))
+                    {
+                        results.push(id);
+                    }
+                    true
+                });
+            }
+            FastSelector::Id(target_id) => {
+                let target = target_id.as_str().as_bytes();
+                walk_descendant_elements_inner(&inner, root, |id, node| {
+                    if node
+                        .get_local_attr(&local_name!("id"))
+                        .is_some_and(|val| case_sensitivity.eq(val.as_bytes(), target))
+                    {
+                        results.push(id);
+                    }
+                    true
+                });
+            }
+            FastSelector::TagClass { orig, lower, class } => {
+                let target = class.as_str().as_bytes();
+                walk_descendant_elements_inner(&inner, root, |id, node| {
+                    if node_matches_tag(node, orig, lower)
+                        && node
+                            .get_local_attr(&local_name!("class"))
+                            .is_some_and(|attr| class_attr_contains(attr, target, case_sensitivity))
+                    {
+                        results.push(id);
+                    }
+                    true
+                });
+            }
+            FastSelector::Attr(attr) => {
+                walk_descendant_elements_inner(&inner, root, |id, node| {
+                    if let NodeData::Element { name, attrs, .. } = &node.data {
+                        if attr.matches(name.ns == ns!(html), attrs) {
+                            results.push(id);
+                        }
+                    }
+                    true
+                });
+            }
+            FastSelector::TagAttr { orig, lower, attr } => {
+                walk_descendant_elements_inner(&inner, root, |id, node| {
+                    if let NodeData::Element { name, attrs, .. } = &node.data {
+                        let is_html = name.ns == ns!(html);
+                        let expected = if is_html { lower } else { orig };
+                        if name.local == *expected && attr.matches(is_html, attrs) {
+                            results.push(id);
+                        }
+                    }
+                    true
+                });
+            }
+            FastSelector::General(prefilter) => {
+                let quirks = if inner.quirks {
+                    QuirksMode::Quirks
+                } else {
+                    QuirksMode::NoQuirks
+                };
+                let mut caches = selectors::context::SelectorCaches::default();
+                let mut context = MatchingContext::new(
+                    MatchingMode::Normal,
+                    None,
+                    &mut caches,
+                    quirks,
+                    NeedsSelectorFlags::No,
+                    MatchingForInvalidation::No,
+                );
+                if inner
+                    .nodes
+                    .get(root.index())
+                    .and_then(Option::as_ref)
+                    .is_some_and(Node::is_element)
+                {
+                    context.scope_element =
+                        Some(BorrowedDomElement::new(self, &inner, root).opaque());
                 }
+                walk_descendant_elements_inner(&inner, root, |desc_id, node| {
+                    if let Some(pf) = prefilter {
+                        if !pf.matches(node, case_sensitivity) {
+                            return true;
+                        }
+                    }
+                    let element = BorrowedDomElement::new(self, &inner, desc_id);
+                    if selectors::matching::matches_selector_list(
+                        &cached.list,
+                        &element,
+                        &mut context,
+                    ) {
+                        results.push(desc_id);
+                    }
+                    true
+                });
             }
         }
         Ok(results)
@@ -895,26 +1963,93 @@ impl DomTree {
     /// Test one element as the selector subject, including when it is
     /// detached or is a direct child of a shadow-tree compatibility root.
     pub fn matches_selector(&self, nid: NodeId, selector: &str) -> Result<bool, String> {
-        if !self
-            .with_node(nid, |node| node.is_element())
-            .unwrap_or(false)
-        {
+        let cached = parse_selector_cached(selector)?;
+        let inner = self.borrow_inner();
+        let Some(node) = inner.nodes.get(nid.index()).and_then(Option::as_ref) else {
+            return Ok(false);
+        };
+        if !node.is_element() {
             return Ok(false);
         }
-        let selector_list = parse_selector(selector)?;
+        let case_sensitivity = if inner.quirks {
+            CaseSensitivity::AsciiCaseInsensitive
+        } else {
+            CaseSensitivity::CaseSensitive
+        };
+        match &cached.fast {
+            FastSelector::Tag { orig, lower } => return Ok(node_matches_tag(node, orig, lower)),
+            FastSelector::TagList(tags) => {
+                return Ok(tags
+                    .iter()
+                    .any(|(orig, lower)| node_matches_tag(node, orig, lower)));
+            }
+            FastSelector::Class(cls) => {
+                return Ok(node.get_local_attr(&local_name!("class")).is_some_and(
+                    |attr| class_attr_contains(attr, cls.as_str().as_bytes(), case_sensitivity),
+                ));
+            }
+            FastSelector::Id(target_id) => {
+                return Ok(node.get_local_attr(&local_name!("id")).is_some_and(|val| {
+                    case_sensitivity.eq(val.as_bytes(), target_id.as_str().as_bytes())
+                }));
+            }
+            FastSelector::TagClass { orig, lower, class } => {
+                return Ok(node_matches_tag(node, orig, lower)
+                    && node.get_local_attr(&local_name!("class")).is_some_and(
+                        |attr| {
+                            class_attr_contains(
+                                attr,
+                                class.as_str().as_bytes(),
+                                case_sensitivity,
+                            )
+                        },
+                    ));
+            }
+            FastSelector::Attr(attr) => {
+                return Ok(match &node.data {
+                    NodeData::Element { name, attrs, .. } => {
+                        attr.matches(name.ns == ns!(html), attrs)
+                    }
+                    _ => false,
+                });
+            }
+            FastSelector::TagAttr { orig, lower, attr } => {
+                return Ok(match &node.data {
+                    NodeData::Element { name, attrs, .. } => {
+                        let is_html = name.ns == ns!(html);
+                        let expected = if is_html { lower } else { orig };
+                        name.local == *expected && attr.matches(is_html, attrs)
+                    }
+                    _ => false,
+                });
+            }
+            FastSelector::General(prefilter) => {
+                if let Some(pf) = prefilter {
+                    if !pf.matches(node, case_sensitivity) {
+                        return Ok(false);
+                    }
+                }
+            }
+        }
+        let quirks = if inner.quirks {
+            QuirksMode::Quirks
+        } else {
+            QuirksMode::NoQuirks
+        };
         let mut caches = selectors::context::SelectorCaches::default();
         let mut context = MatchingContext::new(
             MatchingMode::Normal,
             None,
             &mut caches,
-            self.selector_quirks_mode(),
+            quirks,
             NeedsSelectorFlags::No,
             MatchingForInvalidation::No,
         );
-        context.scope_element = Some(DomElement::new(self, nid).opaque());
+        let element = BorrowedDomElement::new(self, &inner, nid);
+        context.scope_element = Some(element.opaque());
         Ok(selectors::matching::matches_selector_list(
-            &selector_list,
-            &DomElement::new(self, nid),
+            &cached.list,
+            &element,
             &mut context,
         ))
     }
@@ -928,8 +2063,8 @@ impl DomTree {
     /// once, index by key, then only test the handful of candidate rules against
     /// each element instead of scanning the whole tree per rule.
     pub fn compile_rule_selector(&self, selector: &str) -> Option<CompiledSelector> {
-        let list = parse_selector(selector).ok()?;
-        let sel = list.slice().first()?.clone();
+        let cached = parse_selector_cached(selector).ok()?;
+        let sel = cached.list.slice().first()?.clone();
         let specificity = sel.specificity();
         let keys = SubjectKeys::from_vec(subject_keys(&sel));
         let hashes = parser::AncestorHashes::new(&sel, self.selector_quirks_mode());
@@ -1007,18 +2142,29 @@ impl Matcher {
     /// Match `nid` (matched as if it were the subject element; the ancestor
     /// filter reflects `nid`'s ancestors, not `nid` itself) against `compiled`.
     pub fn matches(&mut self, tree: &DomTree, nid: NodeId, compiled: &CompiledSelector) -> bool {
-        if !tree.with_node(nid, |n| n.is_element()).unwrap_or(false) {
+        let inner = tree.borrow_inner();
+        if !inner
+            .nodes
+            .get(nid.index())
+            .and_then(Option::as_ref)
+            .is_some_and(Node::is_element)
+        {
             return false;
         }
+        let quirks = if inner.quirks {
+            QuirksMode::Quirks
+        } else {
+            QuirksMode::NoQuirks
+        };
         let mut context = MatchingContext::new(
             MatchingMode::Normal,
             Some(self.ancestors.filter()),
             &mut self.caches,
-            tree.selector_quirks_mode(),
+            quirks,
             NeedsSelectorFlags::No,
             MatchingForInvalidation::No,
         );
-        let element = DomElement::new(tree, nid);
+        let element = BorrowedDomElement::new(tree, &inner, nid);
         selectors::matching::matches_selector(
             &compiled.sel,
             0,
@@ -1054,9 +2200,20 @@ impl Matcher {
         compiled: &CompiledSelector,
         host: NodeId,
     ) -> bool {
-        if !tree.with_node(nid, |n| n.is_element()).unwrap_or(false) {
+        let inner = tree.borrow_inner();
+        if !inner
+            .nodes
+            .get(nid.index())
+            .and_then(Option::as_ref)
+            .is_some_and(Node::is_element)
+        {
             return false;
         }
+        let quirks = if inner.quirks {
+            QuirksMode::Quirks
+        } else {
+            QuirksMode::NoQuirks
+        };
         let mut context = MatchingContext::new(
             MatchingMode::Normal,
             // The caller's reusable bloom tracks the subject's DOM ancestors.
@@ -1067,12 +2224,12 @@ impl Matcher {
             // without an incompatible ancestor filter.
             None,
             &mut self.caches,
-            tree.selector_quirks_mode(),
+            quirks,
             NeedsSelectorFlags::No,
             MatchingForInvalidation::No,
         );
-        let element = DomElement::new(tree, nid);
-        context.current_host = Some(DomElement::new(tree, host).opaque());
+        let element = BorrowedDomElement::new(tree, &inner, nid);
+        context.current_host = Some(BorrowedDomElement::new(tree, &inner, host).opaque());
         selectors::matching::matches_selector(
             &compiled.sel,
             0,
@@ -1100,61 +2257,78 @@ impl Matcher {
 /// the filter holds exactly the hashes of the current node's ancestor chain.
 struct AncestorFilter {
     filter: Box<selectors::bloom::BloomFilter>,
-    /// Hashes pushed per tree-depth level, so `pop` knows what to remove.
-    levels: Vec<Vec<u32>>,
+    /// Flat stack of masked hashes pushed across all active ancestor levels.
+    hashes: Vec<u32>,
+    /// Start index in `hashes` for each pushed tree-depth level.
+    level_starts: Vec<usize>,
 }
 
 impl AncestorFilter {
     fn new() -> Self {
         AncestorFilter {
             filter: Box::default(),
-            levels: Vec::new(),
+            hashes: Vec::with_capacity(64),
+            level_starts: Vec::with_capacity(32),
         }
     }
 
+    #[inline]
     fn filter(&self) -> &selectors::bloom::BloomFilter {
         &self.filter
     }
 
     fn push(&mut self, tree: &DomTree, nid: NodeId) {
-        let mut hashes = Vec::new();
-        tree.with_node(nid, |node| {
+        self.level_starts.push(self.hashes.len());
+        let inner = tree.borrow_inner();
+        if let Some(node) = inner.nodes.get(nid.index()).and_then(Option::as_ref) {
             if let Some(elem) = node.as_element() {
                 push_hash(
-                    &mut hashes,
+                    &mut self.hashes,
                     &mut self.filter,
-                    CssLocalName(elem.local.clone()).precomputed_hash(),
+                    elem.local.precomputed_hash(),
                 );
-                if let Some(id) = node.get_attribute("id") {
+                if let Some(id) = node.get_local_attr(&local_name!("id")) {
                     push_hash(
-                        &mut hashes,
+                        &mut self.hashes,
                         &mut self.filter,
-                        CssString(id.to_string()).precomputed_hash(),
+                        djb2_hash(id.as_bytes()),
                     );
                 }
-                if let Some(class) = node.get_attribute("class") {
-                    for c in class.split_whitespace() {
-                        push_hash(
-                            &mut hashes,
-                            &mut self.filter,
-                            CssString(c.to_string()).precomputed_hash(),
-                        );
+                if let Some(class) = node.get_local_attr(&local_name!("class")) {
+                    let bytes = class.as_bytes();
+                    let mut i = 0;
+                    let len = bytes.len();
+                    while i < len {
+                        while i < len && is_ascii_html_whitespace(bytes[i]) {
+                            i += 1;
+                        }
+                        let start = i;
+                        while i < len && !is_ascii_html_whitespace(bytes[i]) {
+                            i += 1;
+                        }
+                        if i > start {
+                            push_hash(
+                                &mut self.hashes,
+                                &mut self.filter,
+                                djb2_hash(&bytes[start..i]),
+                            );
+                        }
                     }
                 }
             }
-        });
-        self.levels.push(hashes);
+        }
     }
 
     fn pop(&mut self) {
-        if let Some(hashes) = self.levels.pop() {
-            for h in hashes {
+        if let Some(start) = self.level_starts.pop() {
+            for h in self.hashes.drain(start..) {
                 self.filter.remove_hash(h);
             }
         }
     }
 }
 
+#[inline]
 fn push_hash(hashes: &mut Vec<u32>, filter: &mut selectors::bloom::BloomFilter, hash: u32) {
     let masked = hash & selectors::bloom::BLOOM_HASH_MASK;
     filter.insert_hash(masked);
@@ -1283,9 +2457,9 @@ fn subject_keys(sel: &parser::Selector<ObscuraSelector>) -> Vec<SelectorKey> {
     for comp in sel.iter_raw_match_order() {
         match comp {
             Component::Combinator(_) => break,
-            Component::ID(v) => id = Some(v.0.clone()),
+            Component::ID(v) => id = Some(v.as_str().to_owned()),
             Component::Root => root = true,
-            Component::Class(v) => class = Some(v.0.clone()),
+            Component::Class(v) => class = Some(v.as_str().to_owned()),
             Component::LocalName(l) => local = Some(l.lower_name.0.to_string()),
             Component::AttributeInNoNamespaceExists {
                 local_name_lower, ..
@@ -2089,5 +3263,41 @@ mod tests {
 
         // Document matching parses the selector but has no shadow scope.
         assert!(!tree.matches_selector(item, "::slotted(.item)").unwrap());
+    }
+
+    #[test]
+    fn css_string_stores_precomputed_hash_and_fast_selectors_match_spec() {
+        use precomputed_hash::PrecomputedHash;
+
+        let a = super::CssString::from("badge");
+        let b = super::CssString::from("badge");
+        let c = super::CssString::from("card");
+        assert_eq!(a, b);
+        assert_eq!(a.precomputed_hash(), b.precomputed_hash());
+        assert_ne!(a, c);
+        assert_eq!(super::CssString::default().precomputed_hash(), 5381);
+
+        let tree = parse_html(
+            r#"<!doctype html><html><body>
+                <header class="TopBar"><nav id="Nav1"></nav></header>
+                <main>
+                    <button class="btn primary" data-testid="book-1" aria-label="Book Service 1">Go</button>
+                    <button class="btn" data-testid="other-2" aria-label="Other">No</button>
+                </main>
+                <footer></footer>
+            </body></html>"#,
+        );
+        // FastSelector::TagList, TagAttr, Attr, TagClass, Class, Id
+        assert_eq!(tree.query_selector_all("header, footer, nav").unwrap().len(), 3);
+        assert_eq!(tree.query_selector_all(r#"button[data-testid^="book-"]"#).unwrap().len(), 1);
+        assert_eq!(tree.query_selector_all(r#"[aria-label^="Book Service"]"#).unwrap().len(), 1);
+        assert_eq!(tree.query_selector_all(r#"[data-testid$="-2"]"#).unwrap().len(), 1);
+        assert_eq!(tree.query_selector_all(r#"[data-testid*="her-"]"#).unwrap().len(), 1);
+        assert_eq!(tree.query_selector_all(r#"[data-testid^=""]"#).unwrap().len(), 0);
+        assert_eq!(tree.query_selector_all(r#"[data-testid$=""]"#).unwrap().len(), 0);
+        assert_eq!(tree.query_selector_all(r#"[data-testid*=""]"#).unwrap().len(), 0);
+        assert_eq!(tree.query_selector_all("button.primary").unwrap().len(), 1);
+        assert_eq!(tree.query_selector_all(".topbar").unwrap().len(), 0);
+        assert_eq!(tree.query_selector_all("#nav1").unwrap().len(), 0);
     }
 }
