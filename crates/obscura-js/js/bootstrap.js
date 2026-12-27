@@ -16125,6 +16125,7 @@ function _cssFallbackDeclaration(name, value) {
   if (["color", "background-color", "-webkit-text-fill-color", "caret-color", "text-decoration-color", "accent-color", "fill", "stroke", "outline-color", "border-color", "border-top-color", "border-right-color", "border-bottom-color", "border-left-color"].includes(name) && (lower === "currentcolor" || lower === "transparent")) {
     return true;
   }
+  if (name === "font-family") return value.length > 0;
   if (name === "display") {
     return ["none", "flex", "inline-flex", "inline", "inline-block", "grid",
       "inline-grid", "block", "flow-root", "table", "inline-table", "contents"].includes(lower);

@@ -4315,8 +4315,10 @@ impl Stylesheet {
                         continue;
                     }
                     let v_trimmed = v.trim();
-                    let is_special = v_trimmed.contains("var(")
-                        || v_trimmed.contains("VAR(")
+                    let is_special = v_trimmed
+                        .as_bytes()
+                        .windows(4)
+                        .any(|w| w.eq_ignore_ascii_case(b"var("))
                         || v_trimmed.eq_ignore_ascii_case("initial")
                         || v_trimmed.eq_ignore_ascii_case("inherit")
                         || v_trimmed.eq_ignore_ascii_case("unset")

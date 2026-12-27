@@ -1507,12 +1507,12 @@ fn op_fetch_worker_script_sync(
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let parsed = url::Url::parse(&url)
             .map_err(|e| deno_error::JsErrorBox::generic(format!("Invalid importScripts URL: {e}")))?;
-        let (http_client, allow_private_network, blocks_trackers) = {
+        let (http_client, allow_private_network, blocks_trackers, page_url_str) = {
             let gs = state.borrow::<SharedState>().borrow();
             let client = gs.http_client.clone();
             let allow_priv = client.as_ref().is_some_and(|c| c.allow_private_network);
             let block_tr = client.as_ref().is_some_and(|c| c.blocks_trackers());
-            (client, allow_priv, block_tr)
+            (client, allow_priv, block_tr, gs.url.clone())
         };
         if blocks_trackers
             && parsed
@@ -1520,6 +1520,17 @@ fn op_fetch_worker_script_sync(
                 .is_some_and(obscura_net::is_tracker_blocked)
         {
             return Ok(String::new());
+        }
+        // Single-isolate Worker emulation runs on the page's V8 thread. Allow
+        // same-origin script imports (plus blob: handled in JS) and fail fast on
+        // cross-origin third-party worker scripts so heavy off-origin loops cannot
+        // stall or terminate the main document isolate.
+        if let Ok(doc_url) = url::Url::parse(&page_url_str) {
+            if doc_url.origin().is_tuple() && parsed.origin() != doc_url.origin() {
+                return Err(deno_error::JsErrorBox::generic(
+                    "importScripts cross-origin fetch disabled in single-isolate worker",
+                ));
+            }
         }
         validate_fetch_url(&parsed, allow_private_network)
             .map_err(|e| deno_error::JsErrorBox::generic(format!("importScripts blocked: {e}")))?;
@@ -1535,7 +1546,7 @@ fn op_fetch_worker_script_sync(
                 .map_err(|e| format!("importScripts runtime init failed: {e}"))?;
             rt.block_on(async move {
                 let resp = tokio::time::timeout(
-                    std::time::Duration::from_secs(8),
+                    std::time::Duration::from_millis(1_500),
                     client.fetch(&parsed),
                 )
                 .await
@@ -1544,8 +1555,8 @@ fn op_fetch_worker_script_sync(
                 if resp.status >= 400 {
                     return Err(format!("importScripts HTTP {}", resp.status));
                 }
-                if resp.body.len() > 2 * 1024 * 1024 {
-                    return Err("importScripts response exceeded 2 MiB limit".to_string());
+                if resp.body.len() > 512 * 1024 {
+                    return Err("importScripts response exceeded 512 KiB limit".to_string());
                 }
                 Ok(resp.text())
             })
@@ -12178,7 +12189,7 @@ pub fn build_extension() -> Extension {
     #[cfg(not(all(feature = "native-webgl", target_os = "linux")))]
     const WEBGL: &[OpDecl] = &[];
     #[cfg(all(feature = "layout", not(feature = "render")))]
-    const LAYOUT: &[OpDecl] = &[op_layout_geometry(), op_layout_hit_test()];
+    const LAYOUT: &[OpDecl] = &[op_layout_geometry(), op_layout_hit_test(), op_css_supports()];
     #[cfg(not(all(feature = "layout", not(feature = "render"))))]
     const LAYOUT: &[OpDecl] = &[];
     // bootstrap.js probes with typeof before calling optional render ops.
@@ -14356,7 +14367,7 @@ fn op_check_visibility(
 /// Use the renderer's declaration parser as the single feature-query source
 /// of truth. Keeping this bridge synchronous and state-free makes the common
 /// two-argument `CSS.supports()` overload a single native call.
-#[cfg(feature = "render")]
+#[cfg(any(feature = "layout", feature = "render"))]
 #[op2(fast)]
 fn op_css_supports(#[string] name: &str, #[string] value: &str, assignment: bool) -> bool {
     if assignment && name == "background-image" {
