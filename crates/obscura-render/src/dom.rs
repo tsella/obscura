@@ -419,6 +419,7 @@ fn compute_hit_subtree_bounds(
     transforms: &HashMap<NodeId, crate::Affine2>,
 ) -> crate::fxhash::FxHashMap<NodeId, Rect> {
     let mut bounds = crate::fxhash::fx_hash_map_with_capacity(rects.len() + 2);
+    let has_shadow = tree.has_shadow_roots();
     let doc = tree.document();
     let mut stack: Vec<(NodeId, bool)> = Vec::with_capacity(64);
     stack.push((doc, false));
@@ -430,11 +431,17 @@ fn compute_hit_subtree_bounds(
                 }
             }
             stack.push((id, true));
-            let mut child = tree.with_node(id, |n| n.first_child).flatten();
-            while let Some(c) = child {
-                let next = tree.with_node(c, |n| n.next_sibling).flatten();
-                stack.push((c, false));
-                child = next;
+            if has_shadow {
+                for c in rendered_children(tree, id) {
+                    stack.push((c, false));
+                }
+            } else {
+                let mut child = tree.with_node(id, |n| n.first_child).flatten();
+                while let Some(c) = child {
+                    let next = tree.with_node(c, |n| n.next_sibling).flatten();
+                    stack.push((c, false));
+                    child = next;
+                }
             }
         } else {
             let mut acc: Option<Rect> = None;
@@ -465,16 +472,27 @@ fn compute_hit_subtree_bounds(
                     }
                 }
             }
-            let mut child = tree.with_node(id, |n| n.first_child).flatten();
-            while let Some(c) = child {
-                let next = tree.with_node(c, |n| n.next_sibling).flatten();
-                if let Some(&cb) = bounds.get(&c) {
-                    acc = Some(match acc {
-                        Some(a) => a.union(&cb),
-                        None => cb,
-                    });
+            if has_shadow {
+                for c in rendered_children(tree, id) {
+                    if let Some(&cb) = bounds.get(&c) {
+                        acc = Some(match acc {
+                            Some(a) => a.union(&cb),
+                            None => cb,
+                        });
+                    }
                 }
-                child = next;
+            } else {
+                let mut child = tree.with_node(id, |n| n.first_child).flatten();
+                while let Some(c) = child {
+                    let next = tree.with_node(c, |n| n.next_sibling).flatten();
+                    if let Some(&cb) = bounds.get(&c) {
+                        acc = Some(match acc {
+                            Some(a) => a.union(&cb),
+                            None => cb,
+                        });
+                    }
+                    child = next;
+                }
             }
             if let Some(r) = acc {
                 bounds.insert(id, r);
@@ -503,6 +521,206 @@ impl DomLayout {
         Some(base)
     }
 
+    fn map_node_rect(&self, id: NodeId, base: Rect) -> Rect {
+        if let Some(transform) = self.transforms.get(&id) {
+            transform.map_rect(base)
+        } else if let Some(&(dx, dy)) = self.translates.get(&id) {
+            Rect {
+                x: base.x + dx,
+                y: base.y + dy,
+                width: base.width,
+                height: base.height,
+            }
+        } else {
+            base
+        }
+    }
+
+    fn inline_union_rect(&self, id: NodeId) -> Option<Rect> {
+        let frags = self.inline_fragments.get(&id)?;
+        let mut acc: Option<Rect> = None;
+        for &frag in frags {
+            let r = self.map_node_rect(id, frag);
+            if r.width > 0.0 && r.height > 0.0 {
+                acc = Some(match acc {
+                    Some(a) => a.union(&r),
+                    None => r,
+                });
+            }
+        }
+        acc
+    }
+
+    /// Maximum scrollable document overflow `(max_scroll_x, max_scroll_y)` for
+    /// `viewport`, usable in both `layout`-only and `paint` builds.
+    pub fn document_overflow(&self, tree: &DomTree, viewport: (f32, f32)) -> (f32, f32) {
+        let Some(b) = self.subtree_bounds.get(&tree.document()).copied() else {
+            return (0.0, 0.0);
+        };
+        let max_x = ((b.x + b.width) - viewport.0).max(0.0);
+        let max_y = ((b.y + b.height) - viewport.1).max(0.0);
+        (
+            if max_x.is_finite() { max_x } else { 0.0 },
+            if max_y.is_finite() { max_y } else { 0.0 },
+        )
+    }
+
+    /// Returns `true` when `id` or an enclosing ancestor is `position: fixed`
+    /// (with no intervening positioning containing block such as a CSS transform).
+    pub fn is_viewport_fixed(&self, tree: &DomTree, id: NodeId) -> bool {
+        let mut cur = Some(id);
+        let mut hops = 0usize;
+        while let Some(node) = cur {
+            if hops > 256 {
+                break;
+            }
+            hops += 1;
+            if let Some(style) = self.styles.get(&node) {
+                if style.position_fixed {
+                    // Fixed boxes are viewport-pinned unless an ancestor
+                    // establishes a containing block for fixed descendants.
+                    let mut anc = rendered_parent(tree, node);
+                    let mut anc_hops = 0usize;
+                    let mut captured = false;
+                    while let Some(a) = anc {
+                        if anc_hops > 256 {
+                            break;
+                        }
+                        anc_hops += 1;
+                        if self
+                            .styles
+                            .get(&a)
+                            .is_some_and(|s| s.establishes_positioning_containing_block())
+                        {
+                            captured = true;
+                            break;
+                        }
+                        anc = rendered_parent(tree, a);
+                    }
+                    if !captured {
+                        return true;
+                    }
+                }
+            }
+            cur = rendered_parent(tree, node);
+        }
+        false
+    }
+
+    /// Returns the effective visible document-space bounding box of `id`.
+    ///
+    /// - Returns `None` for `display: none` or completely clipped-out elements.
+    /// - Respects ancestor `overflow: hidden/clip` clips so collapsed drawers
+    ///   yield `None` instead of stale non-zero boxes.
+    /// - When an interactive wrapper (e.g., inline `<a><span>Book</span></a>`,
+    ///   `<button><svg/></button>`, or `display: contents`) has a degenerate own
+    ///   box (`< 1px`), falls back to the union of its visible descendants' rects.
+    pub fn effective_rect(&self, tree: &DomTree, id: NodeId) -> Option<Rect> {
+        let style = self.styles.get(&id);
+        if style.is_some_and(|s| s.display == crate::Display::None) {
+            return None;
+        }
+
+        let clip_rect = |node: NodeId, r: Rect| -> Option<Rect> {
+            let clipped = match self.clip_rects.get(&node).and_then(|c| c.as_ref()) {
+                Some(clip) => clip.intersect_rect(&r)?,
+                None => r,
+            };
+            (clipped.width >= 1.0 && clipped.height >= 1.0).then_some(clipped)
+        };
+
+        let self_visible =
+            style.is_none_or(|s| !s.display_contents && !s.computed_visibility_hidden);
+        if self_visible {
+            if let Some(r) = self.viewport_rect(id) {
+                if r.width >= 1.0 && r.height >= 1.0 {
+                    if let Some(clipped) = clip_rect(id, r) {
+                        return Some(clipped);
+                    }
+                    // Box exists and is non-zero, but completely clipped out by
+                    // an ancestor `overflow: hidden/clip` (e.g. collapsed drawer).
+                    return None;
+                }
+            }
+            if let Some(r) = self.inline_union_rect(id) {
+                if let Some(clipped) = clip_rect(id, r) {
+                    return Some(clipped);
+                }
+            }
+        }
+
+        // Fallback for `0x0` inline wrappers, `display: contents`, or icon-only
+        // buttons: compute the union of visible descendants' clipped rects.
+        let mut union: Option<Rect> = None;
+        let mut stack: Vec<NodeId> = Vec::with_capacity(16);
+        let has_shadow = tree.has_shadow_roots();
+        let push_children = |parent: NodeId, stack: &mut Vec<NodeId>| {
+            if has_shadow {
+                for c in rendered_children(tree, parent) {
+                    stack.push(c);
+                }
+            } else {
+                let mut child = tree.with_node(parent, |n| n.first_child).flatten();
+                while let Some(c) = child {
+                    let next = tree.with_node(c, |n| n.next_sibling).flatten();
+                    stack.push(c);
+                    child = next;
+                }
+            }
+        };
+        push_children(id, &mut stack);
+        let mut visited = 0usize;
+        while let Some(cur) = stack.pop() {
+            visited += 1;
+            if visited > 512 {
+                break;
+            }
+            let cstyle = self.styles.get(&cur);
+            if cstyle.is_some_and(|s| s.display == crate::Display::None) {
+                continue;
+            }
+            let is_elem = tree.with_node(cur, |n| n.is_element()).unwrap_or(false);
+            if is_elem {
+                let cvis =
+                    cstyle.is_none_or(|s| !s.display_contents && !s.computed_visibility_hidden);
+                if cvis {
+                    let cand = self
+                        .viewport_rect(cur)
+                        .filter(|r| r.width >= 1.0 && r.height >= 1.0)
+                        .or_else(|| self.inline_union_rect(cur))
+                        .and_then(|r| clip_rect(cur, r));
+                    if let Some(cr) = cand {
+                        union = Some(match union {
+                            Some(a) => a.union(&cr),
+                            None => cr,
+                        });
+                    }
+                }
+            } else if let Some(runs) = self.text_runs.get(&cur) {
+                // Text nodes inside an inline `<a>Text</a>` without an element
+                // wrapper carry per-word layout rects.
+                let parent_vis = tree
+                    .with_node(cur, |n| n.parent)
+                    .flatten()
+                    .and_then(|p| self.styles.get(&p))
+                    .is_none_or(|s| !s.computed_visibility_hidden);
+                if parent_vis {
+                    for (r, _) in runs {
+                        let mr = self.map_node_rect(id, *r);
+                        if let Some(cr) = clip_rect(id, mr) {
+                            union = Some(match union {
+                                Some(a) => a.union(&cr),
+                                None => cr,
+                            });
+                        }
+                    }
+                }
+            }
+            push_children(cur, &mut stack);
+        }
+        union.filter(|r| r.width >= 1.0 && r.height >= 1.0)
+    }
+
     /// Returns whether `pointer-events: none` applies to `id` in layout style.
     pub fn pointer_events_none(&self, id: NodeId) -> bool {
         self.styles
@@ -510,51 +728,255 @@ impl DomLayout {
             .is_some_and(|s| s.pointer_events_none == Some(true))
     }
 
-    /// Pure-layout CSSOM hit test (no pixel paint required): returns the deepest
-    /// visible element whose viewport box contains `(x, y)` in reverse DOM paint
-    /// order, respecting `visibility: hidden` and `pointer-events: none`.
+    /// Pure-layout CSSOM hit test at scroll `(0, 0)` (no pixel paint required):
+    /// returns the topmost visible element whose viewport box contains `(x, y)`,
+    /// respecting CSS stacking contexts (`z-index`), positioned layers,
+    /// `visibility: hidden`, `pointer-events: none`, overflow clips, and Shadow DOM.
     pub fn hit_test_point(&self, tree: &DomTree, x: f32, y: f32) -> Option<NodeId> {
-        fn walk(layout: &DomLayout, tree: &DomTree, id: NodeId, x: f32, y: f32) -> Option<NodeId> {
-            let Some(&sb) = layout.subtree_bounds.get(&id) else {
-                return None;
-            };
-            if !(x >= sb.x && x < sb.x + sb.width && y >= sb.y && y < sb.y + sb.height) {
+        self.hit_test_point_with_scroll(
+            tree,
+            (0.0, 0.0),
+            (f32::INFINITY, f32::INFINITY),
+            x,
+            y,
+        )
+    }
+
+    /// Scroll-aware pure-layout CSSOM hit test at viewport coordinates `(x, y)`.
+    pub fn hit_test_point_with_scroll(
+        &self,
+        tree: &DomTree,
+        scroll: (f32, f32),
+        viewport: (f32, f32),
+        x: f32,
+        y: f32,
+    ) -> Option<NodeId> {
+        use std::cmp::Ordering;
+
+        if !x.is_finite()
+            || !y.is_finite()
+            || x < 0.0
+            || y < 0.0
+            || x > viewport.0
+            || y > viewport.1
+        {
+            return None;
+        }
+
+        fn hit_ancestors(tree: &DomTree, id: NodeId) -> Vec<NodeId> {
+            let mut ancestors = tree.ancestors(id);
+            for _ in 0..tree.len() {
+                let Some(host) = ancestors
+                    .last()
+                    .and_then(|root| tree.shadow_root_info(*root))
+                    .map(|root| root.host)
+                else {
+                    break;
+                };
+                ancestors.pop();
+                ancestors.push(host);
+                ancestors.extend(tree.ancestors(host));
+            }
+            ancestors
+        }
+
+        fn layout_stacking_z_index(tree: &DomTree, laid: &DomLayout, id: NodeId) -> Option<i32> {
+            let style = laid.styles.get(&id)?;
+            if style.display == crate::Display::None || style.display_contents {
                 return None;
             }
-            let style = layout.styles.get(&id);
-            if let Some(style) = style {
-                if style.display == crate::Display::None {
-                    return None;
+            if style.position_fixed || style.position_sticky {
+                return Some(style.z_index.unwrap_or(0));
+            }
+            let z = style.z_index?;
+            if style.position.is_some() {
+                return Some(z);
+            }
+            let mut parent = rendered_parent(tree, id);
+            let mut hops = 0usize;
+            while let Some(parent_id) = parent {
+                if hops > 256 {
+                    break;
+                }
+                hops += 1;
+                let Some(parent_style) = laid.styles.get(&parent_id) else {
+                    parent = rendered_parent(tree, parent_id);
+                    continue;
+                };
+                if parent_style.display_contents {
+                    parent = rendered_parent(tree, parent_id);
+                    continue;
+                }
+                let is_flex_or_grid = parent_style.display == crate::Display::Grid
+                    || (parent_style.display == crate::Display::Flex
+                        && !parent_style.internal_flex_container);
+                return is_flex_or_grid.then_some(z);
+            }
+            None
+        }
+
+        fn stacking_path(
+            tree: &DomTree,
+            laid: &DomLayout,
+            id: NodeId,
+            ancestors: &[NodeId],
+        ) -> Vec<i32> {
+            ancestors
+                .iter()
+                .rev()
+                .copied()
+                .chain(std::iter::once(id))
+                .filter_map(|node| layout_stacking_z_index(tree, laid, node))
+                .collect()
+        }
+
+        fn compare_stacking_paths(a: &[i32], b: &[i32]) -> Ordering {
+            let common = a.len().min(b.len());
+            for index in 0..common {
+                let order = a[index].cmp(&b[index]);
+                if order != Ordering::Equal {
+                    return order;
                 }
             }
-            let (is_elem, mut child) = tree
-                .with_node(id, |n| (n.is_element(), n.last_child))
-                .unwrap_or((false, None));
-            while let Some(c) = child {
-                if let Some(hit) = walk(layout, tree, c, x, y) {
-                    return Some(hit);
+            if a.len() == b.len() {
+                return Ordering::Equal;
+            }
+            if a.len() == common {
+                if b[common] < 0 {
+                    Ordering::Greater
+                } else {
+                    Ordering::Less
                 }
-                child = tree.with_node(c, |n| n.prev_sibling).flatten();
-            }
-            if !is_elem {
-                return None;
-            }
-            if let Some(style) = style {
-                if style.computed_visibility_hidden || style.pointer_events_none == Some(true) {
-                    return None;
-                }
-            }
-            let rect = layout.viewport_rect(id)?;
-            if rect.width <= 0.0 || rect.height <= 0.0 {
-                return None;
-            }
-            if x >= rect.x && x < rect.x + rect.width && y >= rect.y && y < rect.y + rect.height {
-                Some(id)
+            } else if a[common] < 0 {
+                Ordering::Less
             } else {
-                None
+                Ordering::Greater
             }
         }
-        walk(self, tree, tree.document(), x, y)
+
+        let point = Rect {
+            x,
+            y,
+            width: 0.001,
+            height: 0.001,
+        };
+        let has_shadow = tree.has_shadow_roots();
+        let mut best: Option<(Vec<i32>, bool, usize, usize, NodeId)> = None;
+        let mut order: usize = 0;
+
+        // Pre-order traversal with subtree_bounds pruning (unbounded subtrees
+        // containing fixed/sticky descendants are never pruned, and descendants
+        // inside a viewport-fixed ancestor inherit `in_fixed` top-down so their
+        // subtree bounds are checked in viewport coordinates without subtracting scroll).
+        let mut stack: Vec<(NodeId, bool)> = Vec::with_capacity(64);
+        stack.push((tree.document(), false));
+        while let Some((id, parent_fixed)) = stack.pop() {
+            let style = self.styles.get(&id);
+            if style.is_some_and(|s| s.display == crate::Display::None) {
+                continue;
+            }
+            let fixed = parent_fixed
+                || (style.is_some_and(|s| s.position_fixed)
+                    && self.is_viewport_fixed(tree, id));
+            if !fixed {
+                let Some(sb) = self.subtree_bounds.get(&id).copied() else {
+                    continue;
+                };
+                let sx = sb.x - scroll.0;
+                let sy = sb.y - scroll.1;
+                if !(x >= sx && x < sx + sb.width && y >= sy && y < sy + sb.height) {
+                    continue;
+                }
+            }
+
+            // Push children in reverse so pre-order visits them in DOM paint order.
+            if has_shadow {
+                let children = rendered_children(tree, id);
+                for c in children.into_iter().rev() {
+                    stack.push((c, fixed));
+                }
+            } else {
+                let mut child = tree.with_node(id, |n| n.last_child).flatten();
+                while let Some(c) = child {
+                    stack.push((c, fixed));
+                    child = tree.with_node(c, |n| n.prev_sibling).flatten();
+                }
+            }
+
+            let is_elem = tree.with_node(id, |n| n.is_element()).unwrap_or(false);
+            if !is_elem {
+                continue;
+            }
+            let cur_order = order;
+            order = order.saturating_add(1);
+
+            if let Some(s) = style {
+                if s.display_contents
+                    || s.computed_visibility_hidden
+                    || s.pointer_events_none == Some(true)
+                {
+                    continue;
+                }
+            }
+
+            let Some(mut rect) = self
+                .viewport_rect(id)
+                .filter(|r| r.width > 0.0 && r.height > 0.0)
+                .or_else(|| self.inline_union_rect(id))
+            else {
+                continue;
+            };
+            if !fixed {
+                rect.x -= scroll.0;
+                rect.y -= scroll.1;
+            }
+            if !(x >= rect.x
+                && x < rect.x + rect.width
+                && y >= rect.y
+                && y < rect.y + rect.height)
+            {
+                continue;
+            }
+            if let Some(Some(clip)) = self.clip_rects.get(&id) {
+                let mut shifted_clip = clip.clone();
+                if !fixed {
+                    shifted_clip.translate(-scroll.0, -scroll.1);
+                }
+                if shifted_clip.intersect_rect(&point).is_none() {
+                    continue;
+                }
+            }
+
+            let ancestors = hit_ancestors(tree, id);
+            let path = stacking_path(tree, self, id, &ancestors);
+            let positioned = style.is_some_and(|s| {
+                s.position.is_some() || s.position_fixed || s.position_sticky
+            });
+            let depth = ancestors.len();
+            let replace = best.as_ref().is_none_or(
+                |(best_path, best_positioned, best_depth, best_order, best_id)| {
+                    let stacking = compare_stacking_paths(&path, best_path);
+                    if stacking != Ordering::Equal {
+                        return stacking.is_gt();
+                    }
+                    if ancestors.contains(best_id) {
+                        return true;
+                    }
+                    if hit_ancestors(tree, *best_id).contains(&id) {
+                        return false;
+                    }
+                    positioned
+                        .cmp(best_positioned)
+                        .then_with(|| depth.cmp(best_depth))
+                        .then_with(|| cur_order.cmp(best_order))
+                        .is_gt()
+                },
+            );
+            if replace {
+                best = Some((path, positioned, depth, cur_order, id));
+            }
+        }
+        best.map(|(_, _, _, _, id)| id)
     }
 }
 
@@ -6417,8 +6839,7 @@ fn layout_dom_once(
         // containing-block chain. Merely retaining `height:Percent` is not
         // sufficient: under an auto-height containing block it computes to
         // auto and must never become a post-layout percentage basis.
-<<<<<<< HEAD
-        let mut definite_height_nodes = HashSet::new();
+        let mut definite_height_nodes = crate::fxhash::fx_hash_set_with_capacity(styles.len() / 4);
         // Only branching nodes need a copy of inherited strings and vectors.
         // Text/comment leaves have no style and no descendants to inherit it.
         let has_shadow = tree.has_shadow_roots();
@@ -6435,9 +6856,6 @@ fn layout_dom_once(
                 queue.push((first, inh));
             }
         };
-=======
-        let mut definite_height_nodes = crate::fxhash::fx_hash_set_with_capacity(styles.len() / 4);
->>>>>>> 1ddc9b50 (perf(render): speed up CSS cascade, hit-testing, layout, and paint rasterization)
         let mut queue = vec![(root_id, root_inh)];
         while let Some((id, mut inh)) = queue.pop() {
             // Default the child containing-block width to this element's own
@@ -27067,5 +27485,80 @@ mod tests {
             laid.hit_test_point(&tree, pe_rect.x + 5.0, pe_rect.y + 5.0),
             Some(pe)
         );
+    }
+
+    #[test]
+    fn hit_test_point_respects_stacking_z_index_scroll_and_pointer_events_none() {
+        let html = r#"<!doctype html>
+            <style>
+              body { margin: 0; }
+              #hdr { position: fixed; top: 0; left: 0; width: 400px; height: 60px; z-index: 20; }
+              #nav-btn { display: inline-block; width: 120px; height: 40px; }
+              #hero { width: 800px; height: 1800px; }
+              #below { position: relative; top: 1200px; width: 140px; height: 44px; }
+              #overlay { position: fixed; inset: 0; pointer-events: none; z-index: 999; }
+            </style>
+            <header id="hdr"><a id="nav-btn" href="/services">Services</a></header>
+            <main id="hero"><button id="below">Below Fold</button></main>
+            <div id="overlay"></div>"#;
+        let tree = parse_html(html);
+        let laid = layout_dom(&tree, (800.0, 600.0));
+
+        let nav_btn = tree.get_element_by_id("nav-btn").unwrap();
+        let below = tree.get_element_by_id("below").unwrap();
+
+        // Fixed header with higher z-index wins over later <main> and passes
+        // through the pointer-events:none overlay.
+        assert_eq!(
+            laid.hit_test_point_with_scroll(&tree, (0.0, 0.0), (800.0, 600.0), 30.0, 20.0),
+            Some(nav_btn)
+        );
+        // After scrolling down 1000px, the below-the-fold button sits at y ~= 200
+        // and the fixed header remains at y = 20.
+        assert_eq!(
+            laid.hit_test_point_with_scroll(&tree, (0.0, 1000.0), (800.0, 600.0), 30.0, 20.0),
+            Some(nav_btn)
+        );
+        let below_doc = laid.viewport_rect(below).unwrap();
+        let below_vp_y = below_doc.y - 1000.0 + 10.0;
+        assert_eq!(
+            laid.hit_test_point_with_scroll(
+                &tree,
+                (0.0, 1000.0),
+                (800.0, 600.0),
+                below_doc.x + 10.0,
+                below_vp_y,
+            ),
+            Some(below)
+        );
+    }
+
+    #[test]
+    fn effective_rect_falls_back_to_visible_descendants_and_hides_collapsed_drawer() {
+        let html = r#"<!doctype html>
+            <style>
+              body { margin: 0; }
+              #contents-link { display: contents; }
+              #inner-label { display: inline-block; width: 110px; height: 32px; }
+              #hidden-btn { display: none; width: 100px; height: 40px; }
+              #drawer { height: 0; overflow: hidden; }
+              #drawer-link { display: inline-block; width: 120px; height: 36px; }
+            </style>
+            <a id="contents-link" href="/book"><span id="inner-label">Book</span></a>
+            <button id="hidden-btn">Hidden</button>
+            <div id="drawer"><a id="drawer-link" href="/mobile">Mobile</a></div>"#;
+        let tree = parse_html(html);
+        let laid = layout_dom(&tree, (800.0, 600.0));
+
+        let contents_link = tree.get_element_by_id("contents-link").unwrap();
+        let hidden_btn = tree.get_element_by_id("hidden-btn").unwrap();
+        let drawer_link = tree.get_element_by_id("drawer-link").unwrap();
+
+        let rect = laid
+            .effective_rect(&tree, contents_link)
+            .expect("display:contents wrapper must fall back to visible child rect");
+        assert!(rect.width >= 100.0 && rect.height >= 30.0);
+        assert!(laid.effective_rect(&tree, hidden_btn).is_none());
+        assert!(laid.effective_rect(&tree, drawer_link).is_none());
     }
 }

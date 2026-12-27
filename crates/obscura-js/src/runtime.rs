@@ -26,10 +26,10 @@ use crate::ops::{
     ObscuraState, OriginStorage, RuntimeEvent, CachedNetworkResponseBody, StoredNetworkResponseBody,
     begin_animation_task, build_extension, node_is_script,
 };
+#[cfg(feature = "layout")]
+use crate::ops::clamp_scroll_offset;
 #[cfg(feature = "render")]
-use crate::ops::{
-    clamp_scroll_offset, document_base_url, ensure_resolved_scroll,
-};
+use crate::ops::{document_base_url, ensure_resolved_scroll};
 
 #[cfg(feature = "render")]
 struct RuntimeCanvasSurfaceSource<'a>(&'a HashMap<NodeId, crate::ops::CanvasBackingSurface>);
@@ -1715,6 +1715,11 @@ impl ObscuraJsRuntime {
         gs.activity_generation = 0;
         gs.page_in_flight = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0));
         gs.already_started_scripts.borrow_mut().clear();
+        #[cfg(all(feature = "layout", not(feature = "render")))]
+        {
+            gs.scroll_offset = (0.0, 0.0);
+            gs.cached_layout = None;
+        }
         // A new document owns a fresh retained scene and resource cache.
         #[cfg(feature = "render")]
         {
@@ -2317,7 +2322,7 @@ impl ObscuraJsRuntime {
     }
 
     /// Current clamped root scroll offset shared by CSSOM geometry and paint.
-    #[cfg(feature = "render")]
+    #[cfg(feature = "layout")]
     pub fn scroll_offset(&self) -> (f32, f32) {
         let mut state = self.state.borrow_mut();
         let requested = state.scroll_offset;

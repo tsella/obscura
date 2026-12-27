@@ -396,6 +396,7 @@ fn collect_dom_refs_from_tree(
     frame_index: u32,
     max_refs: usize,
     #[cfg(feature = "layout")] layout_ref: &obscura_render::DomLayout,
+    #[cfg(feature = "layout")] scroll_offset: (f32, f32),
     results: &mut Vec<DomRefInfo>,
 ) {
     let mut label_map: HashMap<String, String> = HashMap::new();
@@ -500,11 +501,16 @@ fn collect_dom_refs_from_tree(
                         .is_some_and(|v| v.eq_ignore_ascii_case("true"));
 
                 #[cfg(feature = "layout")]
-                let bbox = layout_ref.viewport_rect(id).map(|r| DomBoundingBox {
-                    x: f64::from(r.x),
-                    y: f64::from(r.y),
-                    width: f64::from(r.width),
-                    height: f64::from(r.height),
+                let bbox = layout_ref.effective_rect(dom, id).map(|r| {
+                    let fixed = layout_ref.is_viewport_fixed(dom, id);
+                    let x = if fixed { r.x } else { r.x - scroll_offset.0 };
+                    let y = if fixed { r.y } else { r.y - scroll_offset.1 };
+                    DomBoundingBox {
+                        x: f64::from(x),
+                        y: f64::from(y),
+                        width: f64::from(r.width),
+                        height: f64::from(r.height),
+                    }
                 });
                 #[cfg(not(feature = "layout"))]
                 let bbox = None;
@@ -605,6 +611,12 @@ impl Page {
 
         let mut results: Vec<DomRefInfo> = Vec::with_capacity(max_refs.min(64));
 
+        #[cfg(feature = "layout")]
+        let main_scroll = self
+            .js
+            .as_ref()
+            .map_or((0.0, 0.0), |js| js.scroll_offset());
+
         let mut run_main = |dom: &DomTree| {
             #[cfg(feature = "layout")]
             let mut cached_guard = self.cached_agent_layout.borrow_mut();
@@ -639,6 +651,8 @@ impl Page {
                 max_refs,
                 #[cfg(feature = "layout")]
                 layout_ref,
+                #[cfg(feature = "layout")]
+                main_scroll,
                 &mut results,
             );
         };
@@ -664,12 +678,116 @@ impl Page {
                     max_refs,
                     #[cfg(feature = "layout")]
                     &frame_layout,
+                    #[cfg(feature = "layout")]
+                    (0.0, 0.0),
                     &mut results,
                 );
             });
         }
 
         results
+    }
+
+    /// Returns the live viewport-relative effective bounding box for `node_id`
+    /// in the top-level document, accounting for the current scroll offset and
+    /// falling back to visible descendant rects for `0x0` inline/`display:contents`
+    /// wrappers.
+    pub fn node_viewport_rect(&self, node_id: u64) -> Option<DomBoundingBox> {
+        #[cfg(feature = "layout")]
+        {
+            let nid_u32 = u32::try_from(node_id).ok()?;
+            let id = NodeId::new(nid_u32);
+            let viewport = self.layout_viewport();
+            let timeline_origin = self.document_timeline_origin;
+            let scroll = self
+                .js
+                .as_ref()
+                .map_or((0.0, 0.0), |js| js.scroll_offset());
+            let mut result: Option<DomBoundingBox> = None;
+            let mut query = |dom: &DomTree| {
+                let mut cached_guard = self.cached_agent_layout.borrow_mut();
+                let dom_ptr = dom as *const DomTree as usize;
+                let key = (
+                    timeline_origin,
+                    dom_ptr,
+                    dom.len(),
+                    dom.mutation_generation(),
+                    dom.external_stylesheet_generation(),
+                    viewport.0.to_bits(),
+                    viewport.1.to_bits(),
+                );
+                let needs_rebuild = match cached_guard.as_ref() {
+                    Some(entry) => entry.key != key,
+                    None => true,
+                };
+                if needs_rebuild {
+                    let layout = obscura_render::layout_dom(dom, viewport);
+                    *cached_guard = Some(CachedAgentLayout { key, layout });
+                }
+                let layout_ref = &cached_guard.as_ref().expect("just populated").layout;
+                result = layout_ref.effective_rect(dom, id).map(|r| {
+                    let fixed = layout_ref.is_viewport_fixed(dom, id);
+                    let x = if fixed { r.x } else { r.x - scroll.0 };
+                    let y = if fixed { r.y } else { r.y - scroll.1 };
+                    DomBoundingBox {
+                        x: f64::from(x),
+                        y: f64::from(y),
+                        width: f64::from(r.width),
+                        height: f64::from(r.height),
+                    }
+                });
+            };
+            if let Some(js) = &self.js {
+                let _ = js.with_dom(&mut query);
+            } else if let Some(dom) = &self.dom {
+                query(dom);
+            }
+            result
+        }
+        #[cfg(not(feature = "layout"))]
+        {
+            let _ = node_id;
+            None
+        }
+    }
+
+    /// Scrolls `node_id` in the top-level document into the center of the
+    /// viewport (when needed) and returns its fresh viewport-relative bounding box.
+    pub fn scroll_node_into_view_and_rect(&mut self, node_id: u64) -> Option<DomBoundingBox> {
+        let script = format!(
+            r#"(function() {{
+                var el = (typeof globalThis.__obscura_wrapNode === 'function')
+                    ? globalThis.__obscura_wrapNode({node_id})
+                    : null;
+                if (!el) return false;
+                if (typeof el.scrollIntoView === 'function') {{
+                    try {{ el.scrollIntoView({{ behavior: 'instant', block: 'center', inline: 'center' }}); }} catch (_) {{}}
+                }}
+                return true;
+            }})()"#
+        );
+        let _ = self.evaluate(&script);
+        let rect = self.node_viewport_rect(node_id)?;
+        // If JS `scrollIntoView` could not scroll an inline/zero-box wrapper
+        // whose descendants are still outside the viewport, fall back to a
+        // direct `window.scrollBy` centering the effective descendant rect.
+        let (vw, vh) = self.layout_viewport();
+        let vw = f64::from(vw);
+        let vh = f64::from(vh);
+        let outside = rect.x + rect.width <= 0.0
+            || rect.x >= vw
+            || rect.y + rect.height <= 0.0
+            || rect.y >= vh;
+        if outside {
+            let dx = rect.x + 0.5 * rect.width - 0.5 * vw;
+            let dy = rect.y + 0.5 * rect.height - 0.5 * vh;
+            if dx.is_finite() && dy.is_finite() {
+                let fallback = format!("window.scrollBy({dx:.3}, {dy:.3});");
+                let _ = self.evaluate(&fallback);
+                return self.node_viewport_rect(node_id);
+            }
+        }
+        Some(rect)
     }
 
     /// Dispatches a trusted `PointerEvent` + `MouseEvent` (and click activation

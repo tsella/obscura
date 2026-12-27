@@ -819,10 +819,9 @@ pub struct ObscuraState {
     pub(crate) canvas_surfaces: HashMap<NodeId, CanvasBackingSurface>,
     #[cfg(feature = "render")]
     pub viewport: (f32, f32),
-    /// Root scrolling offset in CSS pixels. With render enabled this is
-    /// clamped against the cached document overflow and is the single source
-    /// read by CSSOM geometry and screenshot paint.
-    #[cfg(feature = "render")]
+    /// Root scrolling offset in CSS pixels. Shared by CSSOM geometry,
+    /// hit-testing, and screenshot paint.
+    #[cfg(feature = "layout")]
     pub scroll_offset: (f32, f32),
     /// Element scroll offsets persist by DOM identity across relayout. Dense
     /// renderer ScrollIds are rebuild-local and are resolved only into the
@@ -1103,7 +1102,7 @@ impl ObscuraState {
             canvas_surfaces: HashMap::new(),
             #[cfg(feature = "render")]
             viewport: (1280.0, 720.0),
-            #[cfg(feature = "render")]
+            #[cfg(feature = "layout")]
             scroll_offset: (0.0, 0.0),
             #[cfg(feature = "render")]
             element_scroll_offsets: HashMap::new(),
@@ -6178,6 +6177,7 @@ fn op_console_msg(
     match level {
         "warn" | "warning" => tracing::warn!(target: "obscura::console", "{}", msg),
         "error" => tracing::error!(target: "obscura::console", "{}", msg),
+        "debug" | "trace" => tracing::debug!(target: "obscura::console", "{}", msg),
         _ => tracing::info!(target: "obscura::console", "{}", msg),
     }
 
@@ -12561,7 +12561,13 @@ pub fn build_extension() -> Extension {
     #[cfg(not(all(feature = "native-webgl", target_os = "linux")))]
     const WEBGL: &[OpDecl] = &[];
     #[cfg(all(feature = "layout", not(feature = "render")))]
-    const LAYOUT: &[OpDecl] = &[op_layout_geometry(), op_layout_hit_test(), op_css_supports()];
+    const LAYOUT: &[OpDecl] = &[
+        op_layout_geometry(),
+        op_layout_hit_test(),
+        op_css_supports(),
+        op_scroll_offset(),
+        op_scroll_to(),
+    ];
     #[cfg(not(all(feature = "layout", not(feature = "render"))))]
     const LAYOUT: &[OpDecl] = &[];
     // bootstrap.js probes with typeof before calling optional render ops.
@@ -13960,6 +13966,31 @@ fn op_layout_offset(state: &OpState, nid: u32, parent: u32, body: bool, horizont
 }
 
 #[cfg(all(feature = "layout", not(feature = "render")))]
+pub(crate) fn clamp_scroll_offset(state: &mut ObscuraState, requested: (f32, f32)) -> (f32, f32) {
+    let viewport = state.layout_viewport;
+    let _ = ensure_layout_only(state);
+    let max_overflow = match (state.cached_layout.as_ref(), state.dom.as_ref()) {
+        (Some((_, _, layout)), Some(dom)) => layout.document_overflow(dom, viewport),
+        _ => (0.0, 0.0),
+    };
+    let clamp_axis = |v: f32, max_v: f32| {
+        if v.is_finite() {
+            v.clamp(0.0, max_v.max(0.0))
+        } else {
+            0.0
+        }
+    };
+    let clamped = (
+        clamp_axis(requested.0, max_overflow.0),
+        clamp_axis(requested.1, max_overflow.1),
+    );
+    if state.scroll_offset != clamped {
+        state.scroll_offset = clamped;
+    }
+    state.scroll_offset
+}
+
+#[cfg(all(feature = "layout", not(feature = "render")))]
 fn ensure_layout_only(gs: &mut ObscuraState) -> Option<&obscura_render::DomLayout> {
     let key = (gs.document_generation, gs.activity_generation);
     let stale = match gs.cached_layout.as_ref() {
@@ -13982,12 +14013,22 @@ fn op_layout_geometry(state: &OpState, #[string] nid_str: String, frame_id: u32)
     let nid: u32 = nid_str.parse().unwrap_or(0);
     let nid = obscura_dom::tree::NodeId::new(nid);
     let mut gs = shared.borrow_mut();
-    let Some(layout) = ensure_layout_only(&mut gs) else {
+    let scroll = gs.scroll_offset;
+    let _ = ensure_layout_only(&mut gs);
+    let Some(dom) = gs.dom.as_ref() else {
         return String::new();
     };
-    let Some(rect) = layout.viewport_rect(nid) else {
+    let Some((_, _, layout)) = gs.cached_layout.as_ref() else {
         return String::new();
     };
+    let Some(mut rect) = layout.viewport_rect(nid) else {
+        return String::new();
+    };
+    let viewport_fixed = layout.is_viewport_fixed(dom, nid);
+    if !viewport_fixed {
+        rect.x -= scroll.0;
+        rect.y -= scroll.1;
+    }
     let pointer_events_none = layout.pointer_events_none(nid);
     let mut json = String::with_capacity(192);
     json.push_str("{\"x\":");
@@ -14010,7 +14051,11 @@ fn op_layout_geometry(state: &OpState, #[string] nid_str: String, frame_id: u32)
     push_json_number(&mut json, rect.width);
     json.push_str(",\"height\":");
     push_json_number(&mut json, rect.height);
-    json.push_str("}],\"viewportFixed\":false");
+    json.push_str(if viewport_fixed {
+        "}],\"viewportFixed\":true"
+    } else {
+        "}],\"viewportFixed\":false"
+    });
     json.push_str(if pointer_events_none {
         ",\"pointerEventsNone\":true}"
     } else {
@@ -14024,18 +14069,9 @@ fn op_layout_geometry(state: &OpState, #[string] nid_str: String, frame_id: u32)
 fn op_layout_hit_test(state: &OpState, x: f64, y: f64, frame_id: u32) -> i32 {
     let shared = frame_state(state, frame_id);
     let mut gs = shared.borrow_mut();
-    let key = (gs.document_generation, gs.activity_generation);
-    let stale = match gs.cached_layout.as_ref() {
-        Some((doc_gen, act_gen, _)) => (*doc_gen, *act_gen) != key,
-        None => true,
-    };
-    if stale {
-        let Some(dom) = gs.dom.as_ref() else {
-            return -1;
-        };
-        let layout = obscura_render::layout_dom(dom, gs.layout_viewport);
-        gs.cached_layout = Some((key.0, key.1, layout));
-    }
+    let scroll = gs.scroll_offset;
+    let viewport = gs.layout_viewport;
+    let _ = ensure_layout_only(&mut gs);
     let Some(dom) = gs.dom.as_ref() else {
         return -1;
     };
@@ -14043,8 +14079,29 @@ fn op_layout_hit_test(state: &OpState, x: f64, y: f64, frame_id: u32) -> i32 {
         return -1;
     };
     layout
-        .hit_test_point(dom, x as f32, y as f32)
+        .hit_test_point_with_scroll(dom, scroll, viewport, x as f32, y as f32)
         .map_or(-1, |id| id.index() as i32)
+}
+
+#[cfg(all(feature = "layout", not(feature = "render")))]
+#[op2]
+#[string]
+fn op_scroll_offset(state: &OpState, frame_id: u32) -> String {
+    let shared = frame_state(state, frame_id);
+    let mut gs = shared.borrow_mut();
+    let requested = gs.scroll_offset;
+    let (x, y) = clamp_scroll_offset(&mut gs, requested);
+    format!("{{\"x\":{},\"y\":{}}}", x, y)
+}
+
+#[cfg(all(feature = "layout", not(feature = "render")))]
+#[op2]
+#[string]
+fn op_scroll_to(state: &OpState, x: f64, y: f64, frame_id: u32) -> String {
+    let shared = frame_state(state, frame_id);
+    let mut gs = shared.borrow_mut();
+    let (x, y) = clamp_scroll_offset(&mut gs, (x as f32, y as f32));
+    format!("{{\"x\":{},\"y\":{}}}", x, y)
 }
 
 /// Renderer-backed CSSOM hit test. Returns the native node id or -1 when the

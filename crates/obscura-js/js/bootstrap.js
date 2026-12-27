@@ -468,7 +468,9 @@ async function __fetchDynClassicScript(task) {
     // unlike browsers and dangerous: JSON error payloads and diagnostic HTML
     // must never become script source.
     if (!(parsed.status >= 200 && parsed.status <= 299)) {
-      throw new Error('HTTP ' + (parsed.status || 0));
+      const err = new Error('HTTP ' + (parsed.status || 0));
+      if (parsed.blocked) err.__obscuraBlocked = true;
+      throw err;
     }
     body = parsed.body;
   }
@@ -520,7 +522,11 @@ async function __runDynScriptTask(task) {
     // The internal dispatcher invokes both IDL handlers and registered listeners.
     try { task.fireEvent('load'); } catch(e) {}
   } catch(e) {
-    console.error('Dynamic script fetch error:', e.message);
+    if (e && e.__obscuraBlocked) {
+      console.debug('Dynamic script blocked:', e.message);
+    } else {
+      console.error('Dynamic script fetch error:', e.message);
+    }
     try { task.fireEvent('error'); } catch(ex) {}
   } finally {
     if (task.delaysLoad) {
@@ -2819,6 +2825,18 @@ function _shallowCloneNode(node) {
 // DOM node.  This is also what makes `new EventTarget()` and subclasses used by
 // framework schedulers work: those targets deliberately have no native node id.
 const _eventTargetListeners = new WeakMap();
+// Keep globalThis (JSGlobalProxy) listeners in a dedicated strong Map so
+// snapshot-restored ephemeron GC can never evict window listeners.
+const _windowEventListeners = new Map();
+function _listenersForTarget(target, create) {
+  if (target === globalThis) return _windowEventListeners;
+  let byType = _eventTargetListeners.get(target);
+  if (!byType && create) {
+    byType = new Map();
+    _eventTargetListeners.set(target, byType);
+  }
+  return byType;
+}
 const _eventTargetListenerChanged = new WeakMap();
 const _eventComposedPaths = new WeakMap();
 function _demoteAuthorEvent(event) {
@@ -2838,11 +2856,7 @@ function _eventTargetAdd(target, type, callback, options) {
   const capture = _eventCapture(options);
   const signal = options && typeof options === "object" ? options.signal : null;
   if (signal && signal.aborted) return;
-  let byType = _eventTargetListeners.get(target);
-  if (!byType) {
-    byType = new Map();
-    _eventTargetListeners.set(target, byType);
-  }
+  const byType = _listenersForTarget(target, true);
   let listeners = byType.get(type);
   if (!listeners) {
     listeners = [];
@@ -2865,7 +2879,7 @@ function _eventTargetAdd(target, type, callback, options) {
   }
 }
 function _eventTargetRemove(target, type, callback, options) {
-  const byType = _eventTargetListeners.get(target);
+  const byType = _listenersForTarget(target, false);
   if (!byType) return;
   type = String(type);
   const listeners = byType.get(type);
@@ -2881,7 +2895,7 @@ function _eventTargetRemove(target, type, callback, options) {
     break;
   }
   if (listeners.length === 0) byType.delete(type);
-  if (byType.size === 0) _eventTargetListeners.delete(target);
+  if (byType.size === 0 && target !== globalThis) _eventTargetListeners.delete(target);
   _eventTargetListenerChanged.get(target)?.();
 }
 function _eventTargetDispatch(target, event, authorDispatch = false, invoke = null) {
@@ -2918,9 +2932,9 @@ function _eventTargetDispatch(target, event, authorDispatch = false, invoke = nu
         console.error(error);
       }
     }
-    const listeners = (_eventTargetListeners.get(target)?.get(String(event.type)) || []).slice();
+    const listeners = (_listenersForTarget(target, false)?.get(String(event.type)) || []).slice();
     for (const entry of listeners) {
-      const current = _eventTargetListeners.get(target)?.get(String(event.type));
+      const current = _listenersForTarget(target, false)?.get(String(event.type));
       if (!current || !current.includes(entry)) continue;
       if (entry.once) _eventTargetRemove(target, event.type, entry.callback, entry.capture);
       const callback = entry.callback;
@@ -2989,10 +3003,10 @@ function _domEventInvokeHandlers(target, event, capture, phase) {
     }
   }
 
-  const listeners = (_eventTargetListeners.get(target)?.get(String(event.type)) || []).slice();
+  const listeners = (_listenersForTarget(target, false)?.get(String(event.type)) || []).slice();
   for (const entry of listeners) {
     if (entry.capture !== capture) continue;
-    const current = _eventTargetListeners.get(target)?.get(String(event.type));
+    const current = _listenersForTarget(target, false)?.get(String(event.type));
     if (!current || !current.includes(entry)) continue;
     if (entry.once) _eventTargetRemove(target, event.type, entry.callback, entry.capture);
     try {
