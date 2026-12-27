@@ -13,9 +13,10 @@ pub mod wreq_client;
 
 pub use client::{
     bounded_utf8_post_data, env_allows_private_network, is_forbidden_ip, reqwest_proxy,
-    validate_proxy_url, CallbackRegistry, ObscuraHttpClient, ObscuraNetError, RequestCallback,
-    RequestCredentials, RequestInfo, RequestMode, ResourceRequest, ResourceType, Response,
-    ResponseCallback, ResponseCapturePolicy, SsrfGuardResolver, MAX_CAPTURED_POST_DATA_BYTES,
+    validate_proxy_url, CallbackRegistry, ClientHintsPolicy, ObscuraHttpClient, ObscuraNetError,
+    RequestCallback, RequestCredentials, RequestInfo, RequestMode, ResourceRequest, ResourceType,
+    Response, ResponseCallback, ResponseCapturePolicy, SsrfGuardResolver,
+    MAX_CAPTURED_POST_DATA_BYTES,
 };
 pub use cookies::{
     canonical_domain, default_cookie_path, same_site, CookieInfo, CookieJar, SameSiteContext,

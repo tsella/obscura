@@ -6681,6 +6681,30 @@ fn script_subresource_headers(
     headers
 }
 
+fn fetch_subresource_headers(
+    document: &url::Url,
+    target: &url::Url,
+    prior_site: &'static str,
+    mode: &str,
+) -> Vec<(&'static str, String)> {
+    let fetch_mode = match mode {
+        "no-cors" | "same-origin" | "navigate" | "websocket" => mode,
+        _ => "cors",
+    };
+    let mut headers = vec![
+        ("Sec-Fetch-Dest", "empty".to_string()),
+        ("Sec-Fetch-Mode", fetch_mode.to_string()),
+        (
+            "Sec-Fetch-Site",
+            script_fetch_site(document, target, prior_site).to_string(),
+        ),
+    ];
+    if let Some(referer) = script_referer(document, target, prior_site) {
+        headers.push(("Referer", referer));
+    }
+    headers
+}
+
 async fn fetch_url_inner(
     state: Rc<RefCell<OpState>>, url: String, method: String, headers_json: String,
     body: JsBuffer, origin: String, mode: String, credentials: String,
@@ -6762,8 +6786,12 @@ async fn fetch_url_inner(
         } else {
             None
         };
-        let document_url = (resource_type == ResourceType::Script)
-            .then(|| script_document_url(&gs.url, gs.about_base_url.as_deref())).flatten();
+        let document_url = matches!(
+            resource_type,
+            ResourceType::Script | ResourceType::Fetch | ResourceType::Xhr
+        )
+        .then(|| script_document_url(&gs.url, gs.about_base_url.as_deref()))
+        .flatten();
         (
             jar,
             in_flight,
@@ -7160,10 +7188,18 @@ async fn fetch_url_inner(
             req = req.header("Origin", &page_origin);
         }
 
+        let (accept_language, client_hints) = match &http_client {
+            Some(client) => (
+                client.accept_language.read().await.clone(),
+                client.resolved_client_hints(&user_agent).await,
+            ),
+            None => (String::new(), None),
+        };
+
         // A script destination is fetched with the headers a browser sends for
-        // a script subresource (issue #40). Every other destination keeps
-        // sending exactly what it sent before, and a header the caller set
-        // explicitly always wins.
+        // a script subresource (issue #40). Fetch/XHR requests carry standard
+        // browser Sec-Fetch-*, Referer, Accept-Language, and Client Hints
+        // metadata; any header the caller set explicitly always wins.
         if resource_type == ResourceType::Script {
             if let (Some(document), Ok(target)) =
                 (document_url.as_ref(), url::Url::parse(&current_url))
@@ -7178,6 +7214,42 @@ async fn fetch_url_inner(
                         req = req.header(name, value);
                     }
                 }
+            }
+        } else if matches!(resource_type, ResourceType::Fetch | ResourceType::Xhr) {
+            if let Some((ch_ua, ch_plat, ch_mob)) = &client_hints {
+                for (name, value) in [
+                    ("Sec-CH-UA", ch_ua.as_str()),
+                    ("Sec-CH-UA-Mobile", ch_mob.as_str()),
+                    ("Sec-CH-UA-Platform", ch_plat.as_str()),
+                ] {
+                    if !current_headers
+                        .keys()
+                        .any(|key| key.eq_ignore_ascii_case(name))
+                    {
+                        req = req.header(name, value);
+                    }
+                }
+            }
+            if let (Some(document), Ok(target)) =
+                (document_url.as_ref(), url::Url::parse(&current_url))
+            {
+                for (name, value) in
+                    fetch_subresource_headers(document, &target, script_redirect_site, &mode)
+                {
+                    if !current_headers
+                        .keys()
+                        .any(|key| key.eq_ignore_ascii_case(name))
+                    {
+                        req = req.header(name, value);
+                    }
+                }
+            }
+            if !accept_language.is_empty()
+                && !current_headers
+                    .keys()
+                    .any(|key| key.eq_ignore_ascii_case("accept-language"))
+            {
+                req = req.header("Accept-Language", &accept_language);
             }
         }
 

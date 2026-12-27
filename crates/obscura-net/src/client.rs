@@ -1198,6 +1198,43 @@ async fn read_reqwest_body_into(
     Ok(())
 }
 
+/// Controls whether and how `Sec-CH-UA*` Client Hint headers are emitted on
+/// HTTP requests.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum ClientHintsPolicy {
+    /// Emit Client Hints automatically for Chromium-family User-Agents and
+    /// omit them for non-Chromium User-Agents (such as WebKit or Gecko).
+    #[default]
+    Auto,
+    /// Never emit `Sec-CH-UA*` Client Hint headers.
+    Disabled,
+    /// Emit exact caller-supplied Client Hint header values.
+    Custom {
+        sec_ch_ua: String,
+        sec_ch_ua_mobile: String,
+        sec_ch_ua_platform: String,
+    },
+}
+
+/// Returns `true` when the given User-Agent belongs to a Chromium-family
+/// browser that sends `Sec-CH-UA*` Client Hints.
+fn ua_supports_client_hints(ua: &str) -> bool {
+    let lower = ua.to_ascii_lowercase();
+    if lower.contains("firefox/") && !lower.contains("chrome/") && !lower.contains("chromium/") {
+        return false;
+    }
+    if lower.contains("safari/")
+        && !lower.contains("chrome/")
+        && !lower.contains("chromium/")
+        && !lower.contains("crios/")
+        && !lower.contains("edg/")
+        && !lower.contains("headlesschrome/")
+    {
+        return false;
+    }
+    true
+}
+
 pub struct ObscuraHttpClient {
     client: tokio::sync::OnceCell<Client>,
     transport_driver: OnceLock<tokio::runtime::Handle>,
@@ -1205,6 +1242,7 @@ pub struct ObscuraHttpClient {
     pub cookie_jar: Arc<CookieJar>,
     pub user_agent: RwLock<String>,
     pub accept_language: RwLock<String>,
+    pub client_hints_policy: RwLock<ClientHintsPolicy>,
     pub extra_headers: RwLock<HashMap<String, String>>,
     pub interceptor: RwLock<Option<Box<dyn RequestInterceptor + Send + Sync>>>,
     pub timeout: Duration,
@@ -1503,6 +1541,7 @@ impl ObscuraHttpClient {
                 "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/145.0.0.0 Safari/537.36".to_string(),
             ),
             accept_language: RwLock::new("en-US,en;q=0.9".to_string()),
+            client_hints_policy: RwLock::new(ClientHintsPolicy::Auto),
             extra_headers: RwLock::new(HashMap::new()),
             interceptor: RwLock::new(None),
             in_flight: Arc::new(std::sync::atomic::AtomicU32::new(0)),
@@ -1985,22 +2024,26 @@ impl ObscuraHttpClient {
             }
 
             let ua = self.user_agent.read().await.clone();
-            let (sec_ch_ua, sec_ch_ua_platform, mobile) = chrome_client_hints(&ua);
+            let client_hints = self.resolved_client_hints(&ua).await;
             let mut headers = HeaderMap::new();
-            // Chrome's top-level navigation header order. (reqwest appends
+            // Browser top-level navigation header order. (reqwest appends
             // accept-encoding/host after these, so accept-encoding lands after
-            // accept-language rather than before it; the rest matches Chrome.)
-            headers.insert(
-                HeaderName::from_static("sec-ch-ua"),
-                HeaderValue::from_str(&sec_ch_ua)
-                    .unwrap_or_else(|_| HeaderValue::from_static("\"Not:A-Brand\";v=\"99\", \"Google Chrome\";v=\"145\", \"Chromium\";v=\"145\"")),
-            );
-            headers.insert(HeaderName::from_static("sec-ch-ua-mobile"), HeaderValue::from_static(mobile));
-            headers.insert(
-                HeaderName::from_static("sec-ch-ua-platform"),
-                HeaderValue::from_str(&sec_ch_ua_platform)
-                    .unwrap_or_else(|_| HeaderValue::from_static("\"Windows\"")),
-            );
+            // accept-language rather than before it.)
+            if let Some((sec_ch_ua, sec_ch_ua_platform, mobile)) = client_hints {
+                headers.insert(
+                    HeaderName::from_static("sec-ch-ua"),
+                    HeaderValue::from_str(&sec_ch_ua)
+                        .unwrap_or_else(|_| HeaderValue::from_static("\"Not:A-Brand\";v=\"99\", \"Google Chrome\";v=\"145\", \"Chromium\";v=\"145\"")),
+                );
+                if let Ok(mobile_val) = HeaderValue::from_str(&mobile) {
+                    headers.insert(HeaderName::from_static("sec-ch-ua-mobile"), mobile_val);
+                }
+                headers.insert(
+                    HeaderName::from_static("sec-ch-ua-platform"),
+                    HeaderValue::from_str(&sec_ch_ua_platform)
+                        .unwrap_or_else(|_| HeaderValue::from_static("\"Windows\"")),
+                );
+            }
             if request.mode == RequestMode::Navigate {
                 headers.insert(HeaderName::from_static("upgrade-insecure-requests"), HeaderValue::from_static("1"));
             }
@@ -2217,6 +2260,32 @@ impl ObscuraHttpClient {
 
     pub async fn set_accept_language(&self, accept_language: &str) {
         *self.accept_language.write().await = accept_language.to_string();
+    }
+
+    pub async fn set_client_hints_policy(&self, policy: ClientHintsPolicy) {
+        *self.client_hints_policy.write().await = policy;
+    }
+
+    /// Resolves `(sec-ch-ua, sec-ch-ua-platform, sec-ch-ua-mobile)` according to
+    /// [`ClientHintsPolicy`], returning `None` when Client Hints are disabled or
+    /// incompatible with a non-Chromium User-Agent.
+    pub async fn resolved_client_hints(&self, ua: &str) -> Option<(String, String, String)> {
+        let policy = self.client_hints_policy.read().await.clone();
+        match policy {
+            ClientHintsPolicy::Disabled => None,
+            ClientHintsPolicy::Custom {
+                sec_ch_ua,
+                sec_ch_ua_mobile,
+                sec_ch_ua_platform,
+            } => Some((sec_ch_ua, sec_ch_ua_platform, sec_ch_ua_mobile)),
+            ClientHintsPolicy::Auto => {
+                if !ua_supports_client_hints(ua) {
+                    return None;
+                }
+                let (ch_ua, ch_plat, ch_mob) = chrome_client_hints(ua);
+                Some((ch_ua, ch_plat, ch_mob.to_string()))
+            }
+        }
     }
 
     pub async fn set_extra_headers(&self, headers: HashMap<String, String>) {
@@ -4293,5 +4362,34 @@ mod proxy_validation_tests {
         let multi = "aé".as_bytes(); // 'a' (1 byte) + 'é' (2 bytes)
         assert_eq!(bounded_utf8_post_data(multi, 2).as_deref(), Some("a"));
         assert_eq!(bounded_utf8_post_data(&[0xff, 0x00, 0xfe], 16), None);
+    }
+
+    #[tokio::test]
+    async fn client_hints_policy_respects_auto_disabled_and_custom_modes() {
+        let client = ObscuraHttpClient::new();
+        let blink_ua = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/145.0.0.0 Safari/537.36";
+        let webkit_ua = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.3 Safari/605.1.15";
+        let gecko_ua = "Mozilla/5.0 (X11; Linux x86_64; rv:136.0) Gecko/20100101 Firefox/136.0";
+
+        let auto_blink = client.resolved_client_hints(blink_ua).await;
+        assert!(auto_blink.is_some());
+        assert_eq!(auto_blink.unwrap().1, "\"macOS\"");
+        assert!(client.resolved_client_hints(webkit_ua).await.is_none());
+        assert!(client.resolved_client_hints(gecko_ua).await.is_none());
+
+        client.set_client_hints_policy(ClientHintsPolicy::Disabled).await;
+        assert!(client.resolved_client_hints(blink_ua).await.is_none());
+
+        client
+            .set_client_hints_policy(ClientHintsPolicy::Custom {
+                sec_ch_ua: "\"Not:A-Brand\";v=\"99\", \"Chromium\";v=\"159\"".to_string(),
+                sec_ch_ua_mobile: "?0".to_string(),
+                sec_ch_ua_platform: "\"macOS\"".to_string(),
+            })
+            .await;
+        let custom = client.resolved_client_hints(webkit_ua).await.unwrap();
+        assert!(custom.0.contains("159"));
+        assert_eq!(custom.1, "\"macOS\"");
+        assert_eq!(custom.2, "?0");
     }
 }
