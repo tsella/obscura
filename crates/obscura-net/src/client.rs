@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
@@ -677,19 +678,33 @@ impl ResponseCapturePolicy {
     /// Produces a bounded copy of `resp` for passive observers without cloning
     /// disallowed MIME bodies or bytes beyond `max_body_bytes`.
     pub fn filter_response(&self, resp: &Response) -> Response {
-        let body = if self.allows_mime(resp.content_type()) && self.max_body_bytes > 0 {
-            let cap = resp.body.len().min(self.max_body_bytes);
-            resp.body[..cap].to_vec()
+        self.filter_response_cow(resp).into_owned()
+    }
+
+    /// Borrow-first variant of [`Self::filter_response`] that avoids cloning
+    /// `Response` metadata and body altogether when the response already
+    /// satisfies the policy (empty body, or allowed MIME within `max_body_bytes`),
+    /// and never clones disallowed binary/image bodies.
+    pub fn filter_response_cow<'a>(&self, resp: &'a Response) -> Cow<'a, Response> {
+        if resp.body.is_empty() {
+            return Cow::Borrowed(resp);
+        }
+        let allowed = self.max_body_bytes > 0 && self.allows_mime(resp.content_type());
+        if allowed && resp.body.len() <= self.max_body_bytes {
+            return Cow::Borrowed(resp);
+        }
+        let body = if allowed {
+            resp.body[..self.max_body_bytes].to_vec()
         } else {
             Vec::new()
         };
-        Response {
+        Cow::Owned(Response {
             url: resp.url.clone(),
             status: resp.status,
             headers: resp.headers.clone(),
             body,
             redirected_from: resp.redirected_from.clone(),
-        }
+        })
     }
 }
 
@@ -870,13 +885,43 @@ impl CallbackRegistry {
         }
     }
 
+    fn filtered_response<'a>(&self, resp: &'a Response) -> Cow<'a, Response> {
+        let policy = self
+            .capture_policy
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
+        match policy.as_ref() {
+            Some(p) => p.filter_response_cow(resp),
+            None => Cow::Borrowed(resp),
+        }
+    }
+
     pub async fn fire_response(&self, info: &RequestInfo, resp: &Response) {
         self.flush_response_ops().await;
-        let policy = self.response_capture_policy();
-        let filtered = policy.as_ref().map(|p| p.filter_response(resp));
-        let delivered = filtered.as_ref().unwrap_or(resp);
-        for (_, cb) in self.on_response.read().await.iter() {
-            cb(info, delivered);
+        let callbacks = self.on_response.read().await;
+        if callbacks.is_empty() {
+            return;
+        }
+        let delivered = self.filtered_response(resp);
+        for (_, cb) in callbacks.iter() {
+            cb(info, delivered.as_ref());
+        }
+    }
+
+    pub(crate) async fn fire_response_lazy(
+        &self,
+        resp: &Response,
+        build_info: impl FnOnce() -> RequestInfo,
+    ) {
+        self.flush_response_ops().await;
+        let callbacks = self.on_response.read().await;
+        if callbacks.is_empty() {
+            return;
+        }
+        let info = build_info();
+        let delivered = self.filtered_response(resp);
+        for (_, cb) in callbacks.iter() {
+            cb(&info, delivered.as_ref());
         }
     }
 }
@@ -1021,11 +1066,12 @@ pub(crate) fn validate_url(url: &Url, allow_private_network: bool) -> Result<(),
             // which is checked above. This arm is a belt-and-braces check on
             // names, and the resolver re-checks whatever the name resolves to.
             url::Host::Domain(domain) => {
-                let lower_domain = domain.to_lowercase();
-                if lower_domain == "localhost"
-                    || lower_domain.ends_with(".localhost")
-                    || lower_domain == "127.0.0.1"
-                    || lower_domain == "::1"
+                if domain.eq_ignore_ascii_case("localhost")
+                    || (domain.len() > ".localhost".len()
+                        && domain.as_bytes()[domain.len() - ".localhost".len()..]
+                            .eq_ignore_ascii_case(b".localhost"))
+                    || domain == "127.0.0.1"
+                    || domain == "::1"
                 {
                     return Err(ObscuraNetError::Blocked(format!(
                         "Access to localhost domain '{}' is not allowed",
@@ -1253,6 +1299,12 @@ pub struct ObscuraHttpClient {
     pub cookie_jar: Arc<CookieJar>,
     pub user_agent: RwLock<String>,
     pub accept_language: RwLock<String>,
+    /// Optional override for the `Accept` header on top-level document
+    /// navigations across all engine families.
+    pub custom_accept: RwLock<Option<String>>,
+    /// Optional override for the `Accept-Encoding` header (e.g.
+    /// `"gzip, deflate, br, zstd"`), inserted before `Accept-Language`.
+    pub custom_accept_encoding: RwLock<Option<String>>,
     pub client_hints_policy: RwLock<ClientHintsPolicy>,
     accepted_client_hints: RwLock<HashMap<String, Vec<String>>>,
     pub extra_headers: RwLock<HashMap<String, String>>,
@@ -1554,6 +1606,8 @@ impl ObscuraHttpClient {
                 "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/145.0.0.0 Safari/537.36".to_string(),
             ),
             accept_language: RwLock::new("en-US,en;q=0.9".to_string()),
+            custom_accept: RwLock::new(None),
+            custom_accept_encoding: RwLock::new(None),
             client_hints_policy: RwLock::new(ClientHintsPolicy::Auto),
             accepted_client_hints: RwLock::new(HashMap::new()),
             extra_headers: RwLock::new(HashMap::new()),
@@ -1930,6 +1984,11 @@ impl ObscuraHttpClient {
         let Some(callbacks) = callbacks else {
             return;
         };
+        let has_req = callbacks.has_request_callbacks().await;
+        let has_resp = callbacks.has_response_callbacks().await;
+        if !has_req && !has_resp {
+            return;
+        }
         let request_info = RequestInfo {
             url: url.clone(),
             method: Method::GET.to_string(),
@@ -1937,8 +1996,12 @@ impl ObscuraHttpClient {
             resource_type: request.resource_type,
             post_data: None,
         };
-        callbacks.fire_request(&request_info).await;
-        callbacks.fire_response(&request_info, response).await;
+        if has_req {
+            callbacks.fire_request(&request_info).await;
+        }
+        if has_resp {
+            callbacks.fire_response(&request_info, response).await;
+        }
     }
 
     async fn fetch_with_profile_uncached(
@@ -2033,35 +2096,53 @@ impl ObscuraHttpClient {
 
         for _redirect_count in 0..=max_redirects {
             validate_request_mode(&request, &current_url)?;
-            let request_info = RequestInfo {
-                url: current_url.clone(),
-                method: method.to_string(),
-                headers: match request_headers.as_ref() { Some(headers) => headers.clone(), None => self.extra_headers.read().await.clone() },
-                resource_type: request.resource_type.clone(),
-                post_data: body
-                    .as_deref()
-                    .and_then(|b| bounded_utf8_post_data(b, MAX_CAPTURED_POST_DATA_BYTES)),
+            let has_interceptor = self.interceptor.read().await.is_some();
+            let has_req_cb = match callbacks {
+                Some(cbs) if !request_callback_fired => cbs.has_request_callbacks().await,
+                _ => false,
+            };
+            let request_info = if has_interceptor || has_req_cb {
+                Some(RequestInfo {
+                    url: current_url.clone(),
+                    method: method.to_string(),
+                    headers: match request_headers.as_ref() {
+                        Some(headers) => headers.clone(),
+                        None => self.extra_headers.read().await.clone(),
+                    },
+                    resource_type: request.resource_type,
+                    post_data: body
+                        .as_deref()
+                        .and_then(|b| bounded_utf8_post_data(b, MAX_CAPTURED_POST_DATA_BYTES)),
+                })
+            } else {
+                None
             };
 
-            if let Some(interceptor) = self.interceptor.read().await.as_ref() {
-                match interceptor.intercept(&request_info).await {
-                    InterceptAction::Continue => {}
-                    InterceptAction::Block => {
-                        return Err(ObscuraNetError::Blocked(current_url.to_string()));
-                    }
-                    InterceptAction::Fulfill(response) => {
-                        return Ok(response);
-                    }
-                    InterceptAction::ModifyHeaders(headers) => {
-                        let mut extra = self.extra_headers.write().await;
-                        extra.extend(headers);
+            if has_interceptor {
+                if let (Some(interceptor), Some(info)) =
+                    (self.interceptor.read().await.as_ref(), request_info.as_ref())
+                {
+                    match interceptor.intercept(info).await {
+                        InterceptAction::Continue => {}
+                        InterceptAction::Block => {
+                            return Err(ObscuraNetError::Blocked(current_url.to_string()));
+                        }
+                        InterceptAction::Fulfill(response) => {
+                            return Ok(response);
+                        }
+                        InterceptAction::ModifyHeaders(headers) => {
+                            let mut extra = self.extra_headers.write().await;
+                            extra.extend(headers);
+                        }
                     }
                 }
             }
 
             if !request_callback_fired {
-                if let Some(cbs) = callbacks {
-                    cbs.fire_request(&request_info).await;
+                if let (Some(cbs), Some(info)) = (callbacks, request_info.as_ref()) {
+                    if has_req_cb {
+                        cbs.fire_request(info).await;
+                    }
                 }
                 request_callback_fired = true;
             }
@@ -2099,9 +2180,19 @@ impl ObscuraHttpClient {
             headers.insert(USER_AGENT, HeaderValue::from_str(&ua).unwrap_or_else(|_| {
                 HeaderValue::from_static("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/145.0.0.0 Safari/537.36")
             }));
+            let custom_accept_val = if request.resource_type == ResourceType::Document {
+                self.custom_accept
+                    .read()
+                    .await
+                    .as_deref()
+                    .filter(|s| !s.is_empty())
+                    .and_then(|s| HeaderValue::from_str(s).ok())
+            } else {
+                None
+            };
             headers.insert(
                 reqwest::header::ACCEPT,
-                HeaderValue::from_static(request.accept()),
+                custom_accept_val.unwrap_or_else(|| HeaderValue::from_static(request.accept())),
             );
             headers.insert(
                 HeaderName::from_static("sec-fetch-site"),
@@ -2125,6 +2216,17 @@ impl ObscuraHttpClient {
                 }
             }
             let request_origin = serialized_request_origin(&request, redirect_tainted);
+            if let Some(accept_encoding) = self
+                .custom_accept_encoding
+                .read()
+                .await
+                .as_deref()
+                .filter(|s| !s.is_empty())
+            {
+                if let Ok(value) = HeaderValue::from_str(accept_encoding) {
+                    headers.insert(reqwest::header::ACCEPT_ENCODING, value);
+                }
+            }
             let accept_language = self.accept_language.read().await.clone();
             if let Ok(value) = HeaderValue::from_str(&accept_language) {
                 if !accept_language.is_empty() {
@@ -2236,7 +2338,7 @@ impl ObscuraHttpClient {
             for (k, v) in resp.headers().iter() {
                 merge_response_header(
                     &mut response_headers,
-                    k.as_str().to_lowercase(),
+                    k.as_str().to_owned(),
                     v.to_str().unwrap_or("").to_string(),
                 );
             }
@@ -2309,7 +2411,24 @@ impl ObscuraHttpClient {
             drop(in_flight);
 
             if let Some(cbs) = callbacks {
-                cbs.fire_response(&request_info, captured.get()).await;
+                let extra_snapshot = if request_info.is_none() && request_headers.is_none() {
+                    Some(self.extra_headers.read().await.clone())
+                } else {
+                    None
+                };
+                cbs.fire_response_lazy(captured.get(), || {
+                    request_info.unwrap_or_else(|| RequestInfo {
+                        url: captured.get().url.clone(),
+                        method: method.to_string(),
+                        headers: request_headers
+                            .unwrap_or_else(|| extra_snapshot.unwrap_or_default()),
+                        resource_type: request.resource_type,
+                        post_data: body
+                            .as_deref()
+                            .and_then(|b| bounded_utf8_post_data(b, MAX_CAPTURED_POST_DATA_BYTES)),
+                    })
+                })
+                .await;
             }
 
             return Ok(captured.finish());
@@ -2324,6 +2443,14 @@ impl ObscuraHttpClient {
 
     pub async fn set_accept_language(&self, accept_language: &str) {
         *self.accept_language.write().await = accept_language.to_string();
+    }
+
+    pub async fn set_custom_accept(&self, accept: Option<String>) {
+        *self.custom_accept.write().await = accept;
+    }
+
+    pub async fn set_custom_accept_encoding(&self, accept_encoding: Option<String>) {
+        *self.custom_accept_encoding.write().await = accept_encoding;
     }
 
     pub async fn set_client_hints_policy(&self, policy: ClientHintsPolicy) {
@@ -4731,5 +4858,107 @@ mod proxy_validation_tests {
         assert_eq!(headers.len(), 2);
         assert!(headers.iter().any(|(k, v)| k == "sec-ch-ua-platform-version" && v == "\"15.3.0\""));
         assert!(headers.iter().any(|(k, v)| k == "sec-ch-ua-model" && v == "\"\""));
+    }
+
+    #[test]
+    fn filter_response_cow_borrows_without_cloning_when_within_policy() {
+        let policy = ResponseCapturePolicy::new(64, vec!["application/json".to_string()]);
+        let url = Url::parse("https://example.com/api").unwrap();
+
+        let mut json_headers = HashMap::new();
+        json_headers.insert("content-type".to_string(), "application/json".to_string());
+        let small_json = Response {
+            url: url.clone(),
+            status: 200,
+            headers: json_headers.clone(),
+            body: b"{\"ok\":true}".to_vec(),
+            redirected_from: Vec::new(),
+        };
+        assert!(matches!(policy.filter_response_cow(&small_json), Cow::Borrowed(_)));
+
+        let empty_img = Response {
+            url: url.clone(),
+            status: 204,
+            headers: HashMap::new(),
+            body: Vec::new(),
+            redirected_from: Vec::new(),
+        };
+        assert!(matches!(policy.filter_response_cow(&empty_img), Cow::Borrowed(_)));
+
+        let mut img_headers = HashMap::new();
+        img_headers.insert("content-type".to_string(), "image/png".to_string());
+        let big_img = Response {
+            url,
+            status: 200,
+            headers: img_headers,
+            body: vec![0x89; 2048],
+            redirected_from: Vec::new(),
+        };
+        let filtered = policy.filter_response_cow(&big_img);
+        assert!(matches!(filtered, Cow::Owned(_)));
+        assert!(filtered.body.is_empty());
+    }
+
+    #[tokio::test]
+    async fn custom_accept_and_accept_encoding_order_and_zstd_decompression() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let raw_req = Arc::new(Mutex::new(String::new()));
+        let raw_req_clone = raw_req.clone();
+
+        // Valid RFC 8878 zstd frame encoding "hello zstd parity" (17 bytes).
+        // Generated offline: magic 28 B5 2F FD, single-segment raw block of 17 bytes.
+        let mut zstd_frame = vec![0x28u8, 0xB5, 0x2F, 0xFD, 0x20, 17, 0x89, 0x00, 0x00];
+        zstd_frame.extend_from_slice(b"hello zstd parity");
+
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut buf = vec![0u8; 4096];
+            let n = socket.read(&mut buf).await.unwrap();
+            *raw_req_clone.lock().unwrap() = String::from_utf8_lossy(&buf[..n]).to_string();
+            let header = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Encoding: zstd\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                zstd_frame.len()
+            );
+            socket.write_all(header.as_bytes()).await.unwrap();
+            socket.write_all(&zstd_frame).await.unwrap();
+        });
+
+        let client = ObscuraHttpClient::with_full_options(
+            Arc::new(CookieJar::new()),
+            None,
+            true,
+        );
+        let custom_accept = "text/html,application/xhtml+xml,application/xml;q=0.9,image/jxl,*/*;q=0.8";
+        let custom_encoding = "gzip, deflate, br, zstd";
+        client.set_custom_accept(Some(custom_accept.to_string())).await;
+        client
+            .set_custom_accept_encoding(Some(custom_encoding.to_string()))
+            .await;
+
+        let url = Url::parse(&format!("http://{addr}/")).unwrap();
+        let resp = client.fetch(&url).await.unwrap();
+        server.await.unwrap();
+
+        assert_eq!(resp.body, b"hello zstd parity");
+        let wire = raw_req.lock().unwrap().clone();
+        let wire_lower = wire.to_ascii_lowercase();
+        assert!(
+            wire_lower.contains(&format!("accept: {}", custom_accept.to_ascii_lowercase())),
+            "missing custom Accept on wire: {wire}"
+        );
+        assert!(
+            wire_lower.contains(&format!("accept-encoding: {custom_encoding}")),
+            "missing custom Accept-Encoding on wire: {wire}"
+        );
+        let enc_pos = wire_lower.find("accept-encoding:").unwrap();
+        let lang_pos = wire_lower.find("accept-language:").unwrap();
+        assert!(
+            enc_pos < lang_pos,
+            "Accept-Encoding must appear before Accept-Language on wire: {wire}"
+        );
     }
 }

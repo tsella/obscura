@@ -1,5 +1,4 @@
 use crate::fxhash::FxHashMap;
-use std::borrow::Cow;
 use std::collections::VecDeque;
 use std::sync::{RwLock, RwLockReadGuard, RwLockWriteGuard};
 use url::Url;
@@ -32,16 +31,51 @@ pub fn canonical_domain(domain: &str) -> String {
     let trimmed = domain.trim().trim_start_matches('.');
     if trimmed.bytes().all(|b| b.is_ascii() && !b.is_ascii_uppercase()) {
         trimmed.to_string()
+    } else if trimmed.is_ascii() {
+        trimmed.to_ascii_lowercase()
     } else {
         trimmed.to_lowercase()
     }
 }
 
-fn lowercased_host_cow(host: &str) -> Cow<'_, str> {
-    if host.bytes().all(|b| b.is_ascii() && !b.is_ascii_uppercase()) {
-        Cow::Borrowed(host)
-    } else {
-        Cow::Owned(host.to_lowercase())
+/// Zero-heap-allocation ASCII-lowercased host/domain view for standard DNS
+/// names (<= 256 bytes, RFC 1035 max is 253). Borrows directly when already
+/// lowercase ASCII; falls back to heap allocation only for oversized or
+/// non-ASCII inputs.
+enum LowerHost<'a> {
+    Borrowed(&'a str),
+    Stack([u8; 256], usize),
+    Owned(String),
+}
+
+impl<'a> LowerHost<'a> {
+    #[inline]
+    fn from_host(host: &'a str) -> Self {
+        if host.bytes().all(|b| b.is_ascii() && !b.is_ascii_uppercase()) {
+            Self::Borrowed(host)
+        } else if host.is_ascii() && host.len() <= 256 {
+            let mut buf = [0u8; 256];
+            for (dst, &src) in buf.iter_mut().zip(host.as_bytes()) {
+                *dst = src.to_ascii_lowercase();
+            }
+            Self::Stack(buf, host.len())
+        } else {
+            Self::Owned(host.to_lowercase())
+        }
+    }
+
+    #[inline]
+    fn from_canonical_domain(domain: &'a str) -> Self {
+        Self::from_host(domain.trim().trim_start_matches('.'))
+    }
+
+    #[inline]
+    fn as_str(&self) -> &str {
+        match self {
+            Self::Borrowed(s) => s,
+            Self::Stack(buf, len) => std::str::from_utf8(&buf[..*len]).unwrap_or(""),
+            Self::Owned(s) => s.as_str(),
+        }
     }
 }
 
@@ -361,7 +395,8 @@ impl CookieJar {
             0
         };
 
-        let host_lower = lowercased_host_cow(host);
+        let host_lower = LowerHost::from_host(host);
+        let host_lower = host_lower.as_str();
         let mut header = String::new();
 
         let mut collect = |domain_cookies: &FxHashMap<(String, String), CookieEntry>, is_exact: bool| {
@@ -404,12 +439,12 @@ impl CookieJar {
             }
         };
 
-        if let Some(domain_cookies) = cookies.domains.get(host_lower.as_ref()) {
+        if let Some(domain_cookies) = cookies.domains.get(host_lower) {
             collect(domain_cookies, true);
         }
 
-        if cookies.has_domain_cookies && !host_is_ip_address(&host_lower) {
-            let mut rem = host_lower.as_ref();
+        if cookies.has_domain_cookies && !host_is_ip_address(host_lower) {
+            let mut rem = host_lower;
             while let Some(dot) = rem.find('.') {
                 rem = &rem[dot + 1..];
                 if rem.is_empty() {
@@ -559,7 +594,8 @@ impl CookieJar {
             0
         };
 
-        let host_lower = lowercased_host_cow(host);
+        let host_lower = LowerHost::from_host(host);
+        let host_lower = host_lower.as_str();
         let mut header = String::new();
 
         let mut collect = |domain_cookies: &FxHashMap<(String, String), CookieEntry>, is_exact: bool| {
@@ -592,12 +628,12 @@ impl CookieJar {
             }
         };
 
-        if let Some(domain_cookies) = cookies.domains.get(host_lower.as_ref()) {
+        if let Some(domain_cookies) = cookies.domains.get(host_lower) {
             collect(domain_cookies, true);
         }
 
-        if cookies.has_domain_cookies && !host_is_ip_address(&host_lower) {
-            let mut rem = host_lower.as_ref();
+        if cookies.has_domain_cookies && !host_is_ip_address(host_lower) {
+            let mut rem = host_lower;
             while let Some(dot) = rem.find('.') {
                 rem = &rem[dot + 1..];
                 if rem.is_empty() {
@@ -748,8 +784,11 @@ impl CookieJar {
             for domain_cookies in cookies.values_mut() {
                 domain_cookies.retain(|(entry_name, _), _| entry_name != name);
             }
-        } else if let Some(domain_cookies) = cookies.get_mut(canonical_domain(domain).as_str()) {
-            domain_cookies.retain(|(entry_name, _), _| entry_name != name);
+        } else {
+            let key = LowerHost::from_canonical_domain(domain);
+            if let Some(domain_cookies) = cookies.get_mut(key.as_str()) {
+                domain_cookies.retain(|(entry_name, _), _| entry_name != name);
+            }
         }
         cookies.retain(|_, domain_cookies| !domain_cookies.is_empty());
         cookies.count = cookies.values().map(FxHashMap::len).sum();
@@ -767,10 +806,13 @@ impl CookieJar {
                     !(entry_name == name && matches_path(entry_path))
                 });
             }
-        } else if let Some(domain_cookies) = cookies.get_mut(canonical_domain(domain).as_str()) {
-            domain_cookies.retain(|(entry_name, entry_path), _| {
-                !(entry_name == name && matches_path(entry_path))
-            });
+        } else {
+            let key = LowerHost::from_canonical_domain(domain);
+            if let Some(domain_cookies) = cookies.get_mut(key.as_str()) {
+                domain_cookies.retain(|(entry_name, entry_path), _| {
+                    !(entry_name == name && matches_path(entry_path))
+                });
+            }
         }
         cookies.retain(|_, domain_cookies| !domain_cookies.is_empty());
         cookies.count = cookies.values().map(FxHashMap::len).sum();
@@ -906,22 +948,34 @@ struct PersistedCookie {
 }
 
 pub(crate) fn parse_http_date(s: &str) -> Result<u64, ()> {
-    let months = ["jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"];
+    const MONTHS: [&[u8; 3]; 12] = [
+        b"jan", b"feb", b"mar", b"apr", b"may", b"jun",
+        b"jul", b"aug", b"sep", b"oct", b"nov", b"dec",
+    ];
 
-    let s = s.replace('-', " ");
-    let parts: Vec<&str> = s.split_whitespace().collect();
+    let mut parts = s
+        .split(|c: char| c.is_whitespace() || c == '-')
+        .filter(|part| !part.is_empty());
 
-    if parts.len() < 5 { return Err(()); }
+    let _weekday = parts.next().ok_or(())?;
+    let day_str = parts.next().ok_or(())?;
+    let month_str = parts.next().ok_or(())?;
+    let year_str = parts.next().ok_or(())?;
+    let time_str = parts.next().ok_or(())?;
 
-    let day: u64 = parts[1].parse().map_err(|_| ())?;
-    let month = months.iter().position(|m| parts[2].to_lowercase().starts_with(m))
-        .ok_or(())? as u64 + 1;
-    let year: u64 = parts[3].parse().map_err(|_| ())?;
+    let day: u64 = day_str.parse().map_err(|_| ())?;
+    let month_prefix = month_str.as_bytes().get(..3).ok_or(())?;
+    let month = MONTHS
+        .iter()
+        .position(|m| month_prefix.eq_ignore_ascii_case(*m))
+        .ok_or(())? as u64
+        + 1;
+    let year: u64 = year_str.parse().map_err(|_| ())?;
 
-    let time_parts: Vec<&str> = parts[4].split(':').collect();
-    let hour: u64 = time_parts.first().and_then(|s| s.parse().ok()).unwrap_or(0);
-    let minute: u64 = time_parts.get(1).and_then(|s| s.parse().ok()).unwrap_or(0);
-    let second: u64 = time_parts.get(2).and_then(|s| s.parse().ok()).unwrap_or(0);
+    let mut time_parts = time_str.split(':');
+    let hour: u64 = time_parts.next().and_then(|s| s.parse().ok()).unwrap_or(0);
+    let minute: u64 = time_parts.next().and_then(|s| s.parse().ok()).unwrap_or(0);
+    let second: u64 = time_parts.next().and_then(|s| s.parse().ok()).unwrap_or(0);
 
     // RFC 6265 5.1.1 field ranges. Bounding the year also bounds the calendar
     // walk below: any server can send `Expires=Thu, 01 Jan 99999999999 ...`,
@@ -2512,5 +2566,25 @@ mod tests {
             "JS cookie not visible at sibling path: {}",
             jar.get_js_visible_cookies(&checkout)
         );
+    }
+
+    #[test]
+    fn mixed_case_host_and_http_date_zero_alloc_paths() {
+        let jar = CookieJar::new();
+        let origin = Url::parse("https://Example.COM/app").unwrap();
+        jar.set_cookie(
+            "sid=123; Domain=Example.COM; Path=/; Expires=Thu, 01-Jan-2037 00:00:00 GMT",
+            &origin,
+        );
+        let sub = Url::parse("https://SUB.EXAMPLE.COM/app/page").unwrap();
+        assert!(jar.get_cookie_header_same_site(&sub).contains("sid=123"));
+        assert!(jar.get_js_visible_cookies(&sub).contains("sid=123"));
+
+        jar.delete_cookie("sid", ".EXAMPLE.COM");
+        assert!(jar.get_cookie_header_same_site(&sub).is_empty());
+
+        let hyphen_ts = parse_http_date("Thu, 01-Jan-2037 00:00:00 GMT").unwrap();
+        let space_ts = parse_http_date("Thu, 01 Jan 2037 00:00:00 GMT").unwrap();
+        assert_eq!(hyphen_ts, space_ts);
     }
 }

@@ -7,6 +7,7 @@ const PGL_LIST: &str = include_str!("pgl_domains.txt");
 struct Blocklist {
     domains: FxHashSet<&'static str>,
     has_single_label: bool,
+    max_len: usize,
 }
 
 fn blocklist() -> &'static Blocklist {
@@ -14,12 +15,14 @@ fn blocklist() -> &'static Blocklist {
     BLOCKLIST.get_or_init(|| {
         let mut domains = FxHashSet::with_capacity_and_hasher(4000, Default::default());
         let mut has_single_label = false;
+        let mut max_len = 0usize;
         for line in PGL_LIST.lines() {
             let domain = line.trim();
             if !domain.is_empty() && !domain.starts_with('#') {
                 if !domain.contains('.') {
                     has_single_label = true;
                 }
+                max_len = max_len.max(domain.len());
                 domains.insert(domain);
             }
         }
@@ -27,23 +30,25 @@ fn blocklist() -> &'static Blocklist {
             if !domain.contains('.') {
                 has_single_label = true;
             }
+            max_len = max_len.max(domain.len());
             domains.insert(*domain);
         }
         Blocklist {
             domains,
             has_single_label,
+            max_len,
         }
     })
 }
 
-pub fn is_blocked(host: &str) -> bool {
-    let bl = blocklist();
+#[inline]
+fn is_blocked_lower(bl: &Blocklist, host: &str) -> bool {
     let mut next_dot = host.find('.');
     if next_dot.is_none() && !bl.has_single_label {
         return false;
     }
 
-    if bl.domains.contains(host) {
+    if host.len() <= bl.max_len && bl.domains.contains(host) {
         return true;
     }
 
@@ -54,12 +59,30 @@ pub fn is_blocked(host: &str) -> bool {
         if next_dot.is_none() && !bl.has_single_label {
             break;
         }
-        if bl.domains.contains(domain) {
+        if domain.len() <= bl.max_len && bl.domains.contains(domain) {
             return true;
         }
     }
 
     false
+}
+
+pub fn is_blocked(host: &str) -> bool {
+    let bl = blocklist();
+    if host.bytes().all(|b| !b.is_ascii_uppercase()) {
+        return is_blocked_lower(bl, host);
+    }
+    if host.is_ascii() && host.len() <= 256 {
+        let mut buf = [0u8; 256];
+        for (dst, &src) in buf.iter_mut().zip(host.as_bytes()) {
+            *dst = src.to_ascii_lowercase();
+        }
+        if let Ok(lower) = std::str::from_utf8(&buf[..host.len()]) {
+            return is_blocked_lower(bl, lower);
+        }
+    }
+    let lower = host.to_ascii_lowercase();
+    is_blocked_lower(bl, &lower)
 }
 
 static EXTRA_DOMAINS: &[&str] = &[];
@@ -96,5 +119,12 @@ mod tests {
     #[test]
     fn test_blocklist_size() {
         assert!(blocklist().domains.len() > 3500);
+    }
+
+    #[test]
+    fn test_case_insensitive_ascii_zero_alloc_lookup() {
+        assert!(is_blocked("GOOGLE-ANALYTICS.COM"));
+        assert!(is_blocked("Sub.DoubleClick.Net"));
+        assert!(!is_blocked("Example.COM"));
     }
 }
