@@ -280,6 +280,13 @@ impl FrameRealm {
         &self.origin
     }
 
+    /// Borrows this frame's [`obscura_dom::DomTree`] without cloning it.
+    pub fn with_dom<R>(&self, f: impl FnOnce(&obscura_dom::DomTree) -> R) -> Option<R> {
+        let state = self.realms.borrow().by_frame_id(self.frame_id)?;
+        let borrowed = state.borrow();
+        borrowed.dom.as_ref().map(f)
+    }
+
     /// Whether script from `other_origin` may reach into this frame's DOM. Two
     /// opaque origins are never same-origin, which is why `"null"` never
     /// matches.

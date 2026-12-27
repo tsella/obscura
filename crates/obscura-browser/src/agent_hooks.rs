@@ -340,9 +340,185 @@ fn collect_subtree_text(dom: &DomTree, id: NodeId, max_chars: usize) -> String {
             _ => node.last_child,
         };
         drop(node);
+        if let Some(sr) = dom.shadow_root(cur) {
+            stack.push(sr);
+        }
         push_children_rev(dom, last_child, &mut stack);
     }
     out
+}
+
+fn tree_has_shadow_dom(dom: &DomTree) -> bool {
+    let mut stack: Vec<NodeId> = Vec::with_capacity(32);
+    stack.push(dom.document());
+    while let Some(id) = stack.pop() {
+        if dom.shadow_root(id).is_some() {
+            return true;
+        }
+        let last_child = dom.with_node(id, |n| n.last_child).flatten();
+        push_children_rev(dom, last_child, &mut stack);
+    }
+    false
+}
+
+#[allow(clippy::too_many_arguments)]
+fn collect_dom_refs_from_tree(
+    dom: &DomTree,
+    frame_index: u32,
+    max_refs: usize,
+    #[cfg(feature = "layout")] layout_ref: &obscura_render::DomLayout,
+    results: &mut Vec<DomRefInfo>,
+) {
+    let mut label_map: HashMap<String, String> = HashMap::new();
+    let mut pending_labels: Vec<(usize, String)> = Vec::new();
+    let mut stack: Vec<NodeId> = Vec::with_capacity(64);
+    stack.push(dom.document());
+
+    while let Some(id) = stack.pop() {
+        if results.len() >= max_refs && pending_labels.is_empty() {
+            break;
+        }
+        let Some(node) = dom.borrow_node(id) else {
+            continue;
+        };
+        let last_child = node.last_child;
+        if let NodeData::Element { name, attrs, .. } = &node.data {
+            let tag_raw = name.local.as_ref();
+            if tag_raw.eq_ignore_ascii_case("script")
+                || tag_raw.eq_ignore_ascii_case("style")
+                || tag_raw.eq_ignore_ascii_case("noscript")
+                || tag_raw.eq_ignore_ascii_case("template")
+            {
+                continue;
+            }
+            if tag_raw.eq_ignore_ascii_case("label") {
+                if let Some(for_id) = attr_value_raw(attrs, "for") {
+                    if !for_id.is_empty() && !label_map.contains_key(for_id) {
+                        let text = collect_subtree_text(dom, id, 128);
+                        if !text.is_empty() {
+                            label_map.insert(for_id.to_string(), text);
+                        }
+                    }
+                }
+            }
+            if results.len() < max_refs && is_interactive_element_raw(tag_raw, attrs) {
+                let tag = if tag_raw.bytes().any(|b| b.is_ascii_uppercase()) {
+                    tag_raw.to_ascii_lowercase()
+                } else {
+                    tag_raw.to_string()
+                };
+                let role = attr_value_raw(attrs, "role")
+                    .map(str::trim)
+                    .filter(|r| !r.is_empty())
+                    .map(|r| r.to_ascii_lowercase())
+                    .unwrap_or_else(|| implicit_role_raw(tag_raw, attrs).to_string());
+                let aria_label = attr_value_raw(attrs, "aria-label")
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string);
+                let placeholder = attr_value_raw(attrs, "placeholder")
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string);
+                let title_attr = attr_value_raw(attrs, "title")
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string);
+                let element_id = attr_value_raw(attrs, "id");
+                let label_text = element_id.and_then(|eid| label_map.get(eid).cloned());
+
+                let needs_forward_label =
+                    aria_label.is_none() && label_text.is_none() && element_id.is_some();
+
+                let text = if aria_label.is_none() && label_text.is_none() {
+                    collect_subtree_text(dom, id, 128)
+                } else {
+                    String::new()
+                };
+                let accessible_name = aria_label
+                    .clone()
+                    .or(label_text)
+                    .or_else(|| (!text.is_empty()).then_some(text))
+                    .or_else(|| placeholder.clone())
+                    .or(title_attr)
+                    .unwrap_or_default();
+
+                let is_password = is_password_control_raw(tag_raw, attrs);
+                let input_type = if tag == "input" {
+                    Some(
+                        attr_value_raw(attrs, "type")
+                            .unwrap_or("text")
+                            .to_ascii_lowercase(),
+                    )
+                } else {
+                    None
+                };
+                let value = if is_password {
+                    None
+                } else {
+                    attr_value_raw(attrs, "value").map(str::to_string)
+                };
+                let test_id = attr_value_raw(attrs, "data-testid")
+                    .or_else(|| attr_value_raw(attrs, "data-test-id"))
+                    .map(str::to_string);
+                let href = if tag == "a" {
+                    attr_value_raw(attrs, "href").map(str::to_string)
+                } else {
+                    None
+                };
+                let disabled = has_attr_raw(attrs, "disabled")
+                    || attr_value_raw(attrs, "aria-disabled")
+                        .is_some_and(|v| v.eq_ignore_ascii_case("true"));
+
+                #[cfg(feature = "layout")]
+                let bbox = layout_ref.viewport_rect(id).map(|r| DomBoundingBox {
+                    x: f64::from(r.x),
+                    y: f64::from(r.y),
+                    width: f64::from(r.width),
+                    height: f64::from(r.height),
+                });
+                #[cfg(not(feature = "layout"))]
+                let bbox = None;
+
+                let idx = results.len();
+                if needs_forward_label {
+                    if let Some(eid) = element_id {
+                        pending_labels.push((idx, eid.to_string()));
+                    }
+                }
+
+                results.push(DomRefInfo {
+                    node_id: id.index() as u64,
+                    frame_index,
+                    tag,
+                    role,
+                    accessible_name,
+                    input_type,
+                    is_password,
+                    value,
+                    placeholder,
+                    aria_label,
+                    test_id,
+                    href,
+                    disabled,
+                    bbox,
+                });
+            }
+        }
+        drop(node);
+        // Traverse Shadow DOM roots attached to custom elements / Web Components.
+        if let Some(sr) = dom.shadow_root(id) {
+            stack.push(sr);
+        }
+        push_children_rev(dom, last_child, &mut stack);
+    }
+
+    // Resolve any <label for="id"> that appeared after its target control in DOM order.
+    for (idx, eid) in pending_labels {
+        if let Some(label_text) = label_map.get(&eid) {
+            results[idx].accessible_name = label_text.clone();
+        }
+    }
 }
 
 impl Page {
@@ -352,8 +528,39 @@ impl Page {
         self.callbacks_ref().set_response_capture_policy(policy);
     }
 
+    /// Returns the total number of active document frames (top-level + child iframes).
+    pub fn frame_count(&self) -> usize {
+        1 + self.frames.len()
+    }
+
+    /// Returns `true` if the top-level document or any attached child iframe
+    /// contains at least one Shadow DOM root.
+    pub fn has_shadow_dom(&self) -> bool {
+        if self.with_dom(tree_has_shadow_dom).unwrap_or(false) {
+            return true;
+        }
+        self.frames
+            .iter()
+            .any(|frame| frame.with_dom(tree_has_shadow_dom).unwrap_or(false))
+    }
+
+    /// Borrows the [`DomTree`] for frame index `frame_index` (`0` = top-level
+    /// document, `1..=self.frames.len()` = attached child iframes).
+    pub fn with_frame_dom<R>(
+        &self,
+        frame_index: usize,
+        f: impl FnOnce(&DomTree) -> R,
+    ) -> Option<R> {
+        if frame_index == 0 {
+            self.with_dom(f)
+        } else {
+            self.frames.get(frame_index - 1)?.with_dom(f)
+        }
+    }
+
     /// Collects up to `max_refs` interactive DOM elements natively from the
-    /// Rust [`DomTree`] with cached pure-layout bounding boxes (zero CDP).
+    /// Rust [`DomTree`] (including Shadow DOM roots and attached child iframes)
+    /// with cached pure-layout bounding boxes (zero CDP).
     ///
     /// Performs a single pre-order DFS pass with zero heap allocations on
     /// non-interactive elements, and reuses the cached [`obscura_render::DomLayout`]
@@ -367,7 +574,9 @@ impl Page {
         #[cfg(feature = "layout")]
         let timeline_origin = self.document_timeline_origin;
 
-        let run = |dom: &DomTree| -> Vec<DomRefInfo> {
+        let mut results: Vec<DomRefInfo> = Vec::with_capacity(max_refs.min(64));
+
+        let mut run_main = |dom: &DomTree| {
             #[cfg(feature = "layout")]
             let mut cached_guard = self.cached_agent_layout.borrow_mut();
             #[cfg(feature = "layout")]
@@ -395,164 +604,43 @@ impl Page {
             #[cfg(not(feature = "layout"))]
             let _ = viewport;
 
-            let mut label_map: HashMap<String, String> = HashMap::new();
-            let mut pending_labels: Vec<(usize, String)> = Vec::new();
-            let mut results: Vec<DomRefInfo> = Vec::with_capacity(max_refs.min(64));
-            let mut stack: Vec<NodeId> = Vec::with_capacity(64);
-            stack.push(dom.document());
-
-            while let Some(id) = stack.pop() {
-                if results.len() >= max_refs && pending_labels.is_empty() {
-                    break;
-                }
-                let Some(node) = dom.borrow_node(id) else {
-                    continue;
-                };
-                let last_child = node.last_child;
-                if let NodeData::Element { name, attrs, .. } = &node.data {
-                    let tag_raw = name.local.as_ref();
-                    if tag_raw.eq_ignore_ascii_case("script")
-                        || tag_raw.eq_ignore_ascii_case("style")
-                        || tag_raw.eq_ignore_ascii_case("noscript")
-                        || tag_raw.eq_ignore_ascii_case("template")
-                    {
-                        continue;
-                    }
-                    if tag_raw.eq_ignore_ascii_case("label") {
-                        if let Some(for_id) = attr_value_raw(attrs, "for") {
-                            if !for_id.is_empty() && !label_map.contains_key(for_id) {
-                                let text = collect_subtree_text(dom, id, 128);
-                                if !text.is_empty() {
-                                    label_map.insert(for_id.to_string(), text);
-                                }
-                            }
-                        }
-                    }
-                    if results.len() < max_refs && is_interactive_element_raw(tag_raw, attrs) {
-                        let tag = if tag_raw.bytes().any(|b| b.is_ascii_uppercase()) {
-                            tag_raw.to_ascii_lowercase()
-                        } else {
-                            tag_raw.to_string()
-                        };
-                        let role = attr_value_raw(attrs, "role")
-                            .map(str::trim)
-                            .filter(|r| !r.is_empty())
-                            .map(|r| r.to_ascii_lowercase())
-                            .unwrap_or_else(|| implicit_role_raw(tag_raw, attrs).to_string());
-                        let aria_label = attr_value_raw(attrs, "aria-label")
-                            .map(str::trim)
-                            .filter(|s| !s.is_empty())
-                            .map(str::to_string);
-                        let placeholder = attr_value_raw(attrs, "placeholder")
-                            .map(str::trim)
-                            .filter(|s| !s.is_empty())
-                            .map(str::to_string);
-                        let title_attr = attr_value_raw(attrs, "title")
-                            .map(str::trim)
-                            .filter(|s| !s.is_empty())
-                            .map(str::to_string);
-                        let element_id = attr_value_raw(attrs, "id");
-                        let label_text = element_id.and_then(|eid| label_map.get(eid).cloned());
-
-                        let needs_forward_label =
-                            aria_label.is_none() && label_text.is_none() && element_id.is_some();
-
-                        let text = if aria_label.is_none() && label_text.is_none() {
-                            collect_subtree_text(dom, id, 128)
-                        } else {
-                            String::new()
-                        };
-                        let accessible_name = aria_label
-                            .clone()
-                            .or(label_text)
-                            .or_else(|| (!text.is_empty()).then_some(text))
-                            .or_else(|| placeholder.clone())
-                            .or(title_attr)
-                            .unwrap_or_default();
-
-                        let is_password = is_password_control_raw(tag_raw, attrs);
-                        let input_type = if tag == "input" {
-                            Some(
-                                attr_value_raw(attrs, "type")
-                                    .unwrap_or("text")
-                                    .to_ascii_lowercase(),
-                            )
-                        } else {
-                            None
-                        };
-                        let value = if is_password {
-                            None
-                        } else {
-                            attr_value_raw(attrs, "value").map(str::to_string)
-                        };
-                        let test_id = attr_value_raw(attrs, "data-testid")
-                            .or_else(|| attr_value_raw(attrs, "data-test-id"))
-                            .map(str::to_string);
-                        let href = if tag == "a" {
-                            attr_value_raw(attrs, "href").map(str::to_string)
-                        } else {
-                            None
-                        };
-                        let disabled = has_attr_raw(attrs, "disabled")
-                            || attr_value_raw(attrs, "aria-disabled")
-                                .is_some_and(|v| v.eq_ignore_ascii_case("true"));
-
-                        #[cfg(feature = "layout")]
-                        let bbox = layout_ref.viewport_rect(id).map(|r| DomBoundingBox {
-                            x: f64::from(r.x),
-                            y: f64::from(r.y),
-                            width: f64::from(r.width),
-                            height: f64::from(r.height),
-                        });
-                        #[cfg(not(feature = "layout"))]
-                        let bbox = None;
-
-                        let idx = results.len();
-                        if needs_forward_label {
-                            if let Some(eid) = element_id {
-                                pending_labels.push((idx, eid.to_string()));
-                            }
-                        }
-
-                        results.push(DomRefInfo {
-                            node_id: id.index() as u64,
-                            frame_index: 0,
-                            tag,
-                            role,
-                            accessible_name,
-                            input_type,
-                            is_password,
-                            value,
-                            placeholder,
-                            aria_label,
-                            test_id,
-                            href,
-                            disabled,
-                            bbox,
-                        });
-                    }
-                }
-                drop(node);
-                push_children_rev(dom, last_child, &mut stack);
-            }
-
-            // Resolve any <label for="id"> that appeared after its target control in DOM order.
-            for (idx, eid) in pending_labels {
-                if let Some(label_text) = label_map.get(&eid) {
-                    results[idx].accessible_name = label_text.clone();
-                }
-            }
-
-            results
+            collect_dom_refs_from_tree(
+                dom,
+                0,
+                max_refs,
+                #[cfg(feature = "layout")]
+                layout_ref,
+                &mut results,
+            );
         };
 
         if let Some(js) = &self.js {
-            js.with_dom(run).unwrap_or_default()
+            let _ = js.with_dom(run_main);
         } else if let Some(dom) = &self.dom {
-            run(dom)
-        } else {
-            Vec::new()
+            run_main(dom);
         }
+
+        // Traverse attached child iframe documents up to the remaining `max_refs` budget.
+        for (idx, frame) in self.frames.iter().enumerate() {
+            if results.len() >= max_refs {
+                break;
+            }
+            let frame_index = (idx + 1) as u32;
+            let _ = frame.with_dom(|frame_dom| {
+                #[cfg(feature = "layout")]
+                let frame_layout = obscura_render::layout_dom(frame_dom, viewport);
+                collect_dom_refs_from_tree(
+                    frame_dom,
+                    frame_index,
+                    max_refs,
+                    #[cfg(feature = "layout")]
+                    &frame_layout,
+                    &mut results,
+                );
+            });
+        }
+
+        results
     }
 
     /// Dispatches a trusted `PointerEvent` + `MouseEvent` (and click activation
@@ -821,6 +909,157 @@ impl Page {
         }
     }
 
+    /// Evaluates a JavaScript expression inside frame `frame_index` (`0` = top-level,
+    /// `1..=self.frames.len()` = child iframe).
+    pub fn evaluate_in_frame_index(
+        &mut self,
+        frame_index: u32,
+        expression: &str,
+    ) -> Result<serde_json::Value, String> {
+        if frame_index == 0 {
+            return Ok(self.evaluate(expression));
+        }
+        let idx = (frame_index - 1) as usize;
+        let Some(frame) = self.frames.get(idx) else {
+            return Err("frame_not_found".to_string());
+        };
+        let Some(js) = self.js.as_mut() else {
+            return Err("js_runtime_unavailable".to_string());
+        };
+        frame.evaluate(js, expression)
+    }
+
+    /// Dispatches a trusted `click` activation directly on `node_id` inside
+    /// child iframe `frame_index` (`>= 1`).
+    pub fn click_node_in_frame(&mut self, frame_index: u32, node_id: u64) -> Result<(), String> {
+        let script = format!(
+            r#"(function() {{
+                var el = (typeof globalThis.__obscura_wrapNode === 'function')
+                    ? globalThis.__obscura_wrapNode({node_id})
+                    : null;
+                if (!el) return "ERR:not_found";
+                try {{ if (typeof el.focus === 'function') el.focus(); }} catch (_) {{}}
+                var evt = globalThis.__obscura_markTrusted(
+                    new MouseEvent('click', {{ bubbles: true, cancelable: true, composed: true }})
+                );
+                globalThis.__obscura_dispatchDomEvent(el, evt);
+                return "OK";
+            }})()"#
+        );
+        let val = self.evaluate_in_frame_index(frame_index, &script)?;
+        match val.as_str() {
+            Some("OK") => Ok(()),
+            Some(err) if err.starts_with("ERR:") => Err(err[4..].to_string()),
+            _ => Err("click_in_frame_failed".to_string()),
+        }
+    }
+
+    /// Sets an input/textarea value inside frame `frame_index` (`0` = top-level,
+    /// `>= 1` = child iframe) with framework-compatible native setter + trusted events.
+    pub fn set_input_value_in_frame(
+        &mut self,
+        frame_index: u32,
+        node_id: u64,
+        value: &str,
+        clear_first: bool,
+    ) -> Result<(), String> {
+        if frame_index == 0 {
+            return self.set_input_value_with_events(node_id, value, clear_first);
+        }
+        let value_json = serde_json::to_string(value)
+            .map_err(|_| "failed to encode input value".to_string())?;
+        let clear_js = if clear_first { "true" } else { "false" };
+        let script = format!(
+            r#"(function() {{
+                var el = (typeof globalThis.__obscura_wrapNode === 'function')
+                    ? globalThis.__obscura_wrapNode({node_id})
+                    : null;
+                if (!el) return "ERR:element not found";
+                var tag = (el.tagName || '').toUpperCase();
+                var prevValue = (typeof el.value === 'string') ? el.value : '';
+                var nextValue = {clear_js} ? {value_json} : (prevValue + {value_json});
+                try {{ if (typeof el.focus === 'function') el.focus(); }} catch (_) {{}}
+                if (tag === 'INPUT' || tag === 'TEXTAREA') {{
+                    var proto = tag === 'TEXTAREA'
+                        ? (globalThis.HTMLTextAreaElement && globalThis.HTMLTextAreaElement.prototype)
+                        : (globalThis.HTMLInputElement && globalThis.HTMLInputElement.prototype);
+                    var desc = proto ? Object.getOwnPropertyDescriptor(proto, 'value') : null;
+                    if (desc && typeof desc.set === 'function') desc.set.call(el, nextValue);
+                    else el.value = nextValue;
+                }} else {{
+                    el.textContent = nextValue;
+                }}
+                globalThis.__obscura_dispatchDomEvent(el, globalThis.__obscura_markTrusted(new Event('input', {{ bubbles: true, composed: true }})));
+                globalThis.__obscura_dispatchDomEvent(el, globalThis.__obscura_markTrusted(new Event('change', {{ bubbles: true }})));
+                return "OK";
+            }})()"#
+        );
+        let val = self.evaluate_in_frame_index(frame_index, &script)?;
+        match val.as_str() {
+            Some("OK") => Ok(()),
+            Some(err) if err.starts_with("ERR:") => Err(err[4..].to_string()),
+            _ => Err("set_input_value_in_frame_failed".to_string()),
+        }
+    }
+
+    /// Selects an `<option>` inside `<select>` in frame `frame_index` (`0` = top-level,
+    /// `>= 1` = child iframe).
+    pub fn select_option_in_frame(
+        &mut self,
+        frame_index: u32,
+        node_id: u64,
+        value_or_label: &str,
+    ) -> Result<String, String> {
+        if frame_index == 0 {
+            return self.select_option(node_id, value_or_label);
+        }
+        let target_json = serde_json::to_string(value_or_label)
+            .map_err(|_| "failed to encode option selector".to_string())?;
+        let script = format!(
+            r#"(function() {{
+                var el = (typeof globalThis.__obscura_wrapNode === 'function')
+                    ? globalThis.__obscura_wrapNode({node_id})
+                    : null;
+                if (!el || (el.tagName || '').toUpperCase() !== 'SELECT') {{
+                    return JSON.stringify({{ ok: false, error: "target is not a <select> element" }});
+                }}
+                var want = {target_json};
+                var wantLower = want.trim().toLowerCase();
+                var opts = el.querySelectorAll ? Array.from(el.querySelectorAll('option')) : [];
+                var matched = opts.find(function(o) {{ return o.value === want; }})
+                    || opts.find(function(o) {{ return (o.textContent || '').trim() === want.trim(); }})
+                    || opts.find(function(o) {{ return (o.value || '').trim().toLowerCase() === wantLower; }})
+                    || opts.find(function(o) {{ return (o.textContent || '').trim().toLowerCase() === wantLower; }});
+                if (!matched) {{
+                    return JSON.stringify({{ ok: false, error: "matching <option> not found" }});
+                }}
+                for (var i = 0; i < opts.length; i++) {{ opts[i].selected = (opts[i] === matched); }}
+                el.value = matched.value;
+                globalThis.__obscura_dispatchDomEvent(el, globalThis.__obscura_markTrusted(new Event('input', {{ bubbles: true, composed: true }})));
+                globalThis.__obscura_dispatchDomEvent(el, globalThis.__obscura_markTrusted(new Event('change', {{ bubbles: true }})));
+                return JSON.stringify({{ ok: true, value: String(matched.value || '') }});
+            }})()"#
+        );
+        let val = self.evaluate_in_frame_index(frame_index, &script)?;
+        let parsed: serde_json::Value = val
+            .as_str()
+            .and_then(|s| serde_json::from_str(s).ok())
+            .ok_or_else(|| "select_option_in_frame evaluation failed".to_string())?;
+        if parsed.get("ok").and_then(|v| v.as_bool()) == Some(true) {
+            Ok(parsed
+                .get("value")
+                .and_then(|v| v.as_str())
+                .unwrap_or_default()
+                .to_string())
+        } else {
+            Err(parsed
+                .get("error")
+                .and_then(|v| v.as_str())
+                .unwrap_or("select_option_in_frame failed")
+                .to_string())
+        }
+    }
+
     /// Returns the number of currently in-flight network requests for this page.
     pub fn in_flight_requests(&self) -> usize {
         let js_in_flight = self.js.as_ref().map_or(0, |js| js.in_flight_count());
@@ -846,7 +1085,8 @@ impl Page {
             js.pump_event_loop_bounded(drain_ms).await;
         }
 
-        let mut last_activity = self.js.as_ref().map_or(0, |js| js.activity_generation());
+        let mut last_activity = self.js.as_ref().map_or(0, |js| js.activity_generation())
+            ^ (self.frames.len() as u64).rotate_left(32);
         let mut quiet_since: Option<Instant> = (self.in_flight_requests() == 0).then(Instant::now);
 
         loop {
@@ -857,7 +1097,8 @@ impl Page {
             let remaining_deadline = deadline.saturating_sub(elapsed);
 
             let in_flight = self.in_flight_requests();
-            let cur_activity = self.js.as_ref().map_or(0, |js| js.activity_generation());
+            let cur_activity = self.js.as_ref().map_or(0, |js| js.activity_generation())
+                ^ (self.frames.len() as u64).rotate_left(32);
 
             if in_flight == 0 && cur_activity == last_activity {
                 let since = *quiet_since.get_or_insert_with(Instant::now);
