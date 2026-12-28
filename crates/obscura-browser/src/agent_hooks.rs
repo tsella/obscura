@@ -418,6 +418,9 @@ fn collect_dom_refs_from_tree(
                 || tag_raw.eq_ignore_ascii_case("style")
                 || tag_raw.eq_ignore_ascii_case("noscript")
                 || tag_raw.eq_ignore_ascii_case("template")
+                || has_attr_raw(attrs, "inert")
+                || attr_value_raw(attrs, "aria-hidden")
+                    .is_some_and(|v| v.trim().eq_ignore_ascii_case("true"))
             {
                 continue;
             }
@@ -892,24 +895,88 @@ impl Page {
                                     globalThis.__obscura_dispatchDomEvent(target, globalThis.__obscura_markTrusted(new Event('change', {{ bubbles: true }})));
                                 }} catch (_) {{}}
                             }}
-                            var link = target.closest ? target.closest('a[href]') : null;
-                            var submitBtn = tag === 'BUTTON' ? target : (target.closest ? target.closest('button') : null);
+                            function closestComposed(node, sel) {{
+                                var cur = node;
+                                for (var i = 0; cur && i < 128; i++) {{
+                                    if (cur.nodeType === 1 && typeof cur.matches === 'function') {{
+                                        try {{ if (cur.matches(sel)) return cur; }} catch (_) {{}}
+                                    }}
+                                    if (cur.parentElement) cur = cur.parentElement;
+                                    else if (cur.parentNode && cur.parentNode.nodeType === 1) cur = cur.parentNode;
+                                    else if (typeof cur.getRootNode === 'function') {{
+                                        var root = cur.getRootNode();
+                                        cur = (root && root.host && root.host !== cur) ? root.host : null;
+                                    }} else {{
+                                        cur = null;
+                                    }}
+                                }}
+                                return null;
+                            }}
+                            var link = closestComposed(target, 'a[href]');
+                            var submitBtn = tag === 'BUTTON' ? target : closestComposed(target, 'button');
                             var submitType = submitBtn ? ((submitBtn.getAttribute('type') || '').toLowerCase()) : '';
                             var isInputSubmit = tag === 'INPUT' && ty === 'submit';
                             if (link) {{
                                 var href = link.getAttribute('href');
                                 if (href && !href.startsWith('javascript:')) {{
-                                    if (href.startsWith('#')) history.pushState(null, '', href);
-                                    else location.assign(href);
+                                    var linkTarget = ((link.getAttribute && link.getAttribute('target')) || '').trim().toLowerCase();
+                                    if (href.startsWith('#')) {{
+                                        try {{
+                                            location.hash = href;
+                                        }} catch (_) {{
+                                            try {{ history.pushState(null, '', href); }} catch (__) {{}}
+                                        }}
+                                        var fragId = href.slice(1);
+                                        if (fragId) {{
+                                            try {{
+                                                var fragRoot = (typeof target.getRootNode === 'function') ? target.getRootNode() : document;
+                                                var fragEl = (fragRoot && typeof fragRoot.getElementById === 'function' && fragRoot.getElementById(fragId))
+                                                    || document.getElementById(fragId);
+                                                if (fragEl && typeof fragEl.scrollIntoView === 'function') fragEl.scrollIntoView();
+                                            }} catch (_) {{}}
+                                        }}
+                                    }} else if (linkTarget === '_blank' && typeof globalThis.open === 'function') {{
+                                        try {{ globalThis.open(link.href || href, '_blank'); }} catch (_) {{ location.assign(href); }}
+                                    }} else {{
+                                        location.assign(href);
+                                    }}
                                 }}
                             }} else if ((submitBtn && submitType !== 'button' && submitType !== 'reset') || isInputSubmit) {{
                                 var ctrl = submitBtn || target;
-                                var form = ctrl.form || (ctrl.closest ? ctrl.closest('form') : null);
+                                var form = ctrl.form || closestComposed(ctrl, 'form');
                                 if (form) {{
                                     try {{
                                         if (typeof form.requestSubmit === 'function') form.requestSubmit(ctrl);
                                         else if (typeof form.submit === 'function') form.submit();
                                     }} catch (_) {{}}
+                                }}
+                            }} else if (tag !== 'INPUT' && tag !== 'SELECT' && tag !== 'TEXTAREA') {{
+                                var lbl = closestComposed(target, 'label');
+                                if (lbl) {{
+                                    var forId = lbl.getAttribute ? lbl.getAttribute('for') : null;
+                                    var lblRoot = (typeof lbl.getRootNode === 'function') ? lbl.getRootNode() : document;
+                                    var associated = lbl.control || (forId
+                                        ? ((lblRoot && typeof lblRoot.getElementById === 'function' && lblRoot.getElementById(forId)) || document.getElementById(forId))
+                                        : (lbl.querySelector ? lbl.querySelector('input,select,textarea,button') : null));
+                                    var assocDisabled = associated && typeof globalThis.__obscura_isDisabled === 'function'
+                                        && globalThis.__obscura_isDisabled(associated);
+                                    if (associated && associated !== target && !assocDisabled) {{
+                                        try {{ if (typeof associated.focus === 'function') associated.focus(); }} catch (_) {{}}
+                                        var atag = (associated.tagName || '').toUpperCase();
+                                        var aty = ((associated.getAttribute && associated.getAttribute('type')) || '').toLowerCase();
+                                        var aCheckable = atag === 'INPUT' && (aty === 'checkbox' || aty === 'radio');
+                                        if (aCheckable && typeof globalThis.__obscura_setInputChecked === 'function' && typeof globalThis.__obscura_inputChecked === 'function') {{
+                                            var prevChk = globalThis.__obscura_inputChecked(associated);
+                                            globalThis.__obscura_setInputChecked(associated, aty === 'radio' ? true : !prevChk);
+                                        }}
+                                        var aOk = mEvt(associated, 'click', true, 1, null);
+                                        if (aOk && aCheckable) {{
+                                            try {{
+                                                globalThis.__obscura_dispatchDomEvent(associated, globalThis.__obscura_markTrusted(new Event('input', {{ bubbles: true }})));
+                                                globalThis.__obscura_dispatchDomEvent(associated, globalThis.__obscura_markTrusted(new Event('change', {{ bubbles: true }})));
+                                            }} catch (_) {{}}
+                                        }}
+                                    }}
                                 }}
                             }}
                         }}
@@ -1658,6 +1725,177 @@ mod tests {
         assert_eq!(
             obscura_net::parse_content_disposition_attachment(r#"inline; filename="view.pdf""#),
             None
+        );
+    }
+
+    async fn spawn_test_html(html: &'static str) -> (String, tokio::task::JoinHandle<()>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind loopback");
+        let addr = listener.local_addr().expect("local addr");
+        let handle = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut buf = [0u8; 4096];
+                let _ = sock.read(&mut buf).await;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    html.len(),
+                    html
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+        (format!("http://127.0.0.1:{}/", addr.port()), handle)
+    }
+
+    #[tokio::test]
+    async fn response_body_limits_zero_disables_buffering_and_frees_memory() {
+        let html = "<!doctype html><html><body><p>ok</p></body></html>";
+        let (url, handle) = spawn_test_html(html).await;
+        let ctx = Arc::new(BrowserContext::with_storage_and_network(
+            "resp-limit-test".to_string(),
+            None,
+            false,
+            None,
+            None,
+            true,
+        ));
+        let mut page = Page::new("resp-limit-page".to_string(), ctx);
+        page.set_response_body_limits(0, 0);
+        page.navigate(&url).await.expect("navigate");
+        handle.abort();
+
+        assert!(
+            !page.network_events.is_empty(),
+            "network_events metadata should still be recorded"
+        );
+        let req_id = page.network_events[0].request_id.clone();
+        assert!(
+            page.get_response_body(&req_id).is_none(),
+            "raw response body must not be buffered when limit is (0, 0)"
+        );
+    }
+
+    #[cfg(feature = "layout")]
+    #[test]
+    fn collect_dom_refs_hides_inert_aria_hidden_opacity_zero_and_pointer_events_none() {
+        let html = r#"<!doctype html><html><head><style>
+            button, a { display: inline-block; width: 120px; height: 40px; }
+            .pe-none { pointer-events: none; }
+            .op-zero { opacity: 0; }
+        </style></head><body>
+            <nav aria-hidden="true"><a id="drawer-link" href="/hidden">Drawer Services</a></nav>
+            <div inert><button id="inert-btn">Inert Action</button></div>
+            <button id="pe-btn" class="pe-none">Ghost Button</button>
+            <div class="op-zero"><button id="op-btn">Invisible Button</button></div>
+            <button id="real-btn"><svg aria-hidden="true"></svg>Book Now</button>
+        </body></html>"#;
+        let ctx = Arc::new(BrowserContext::new("phantom-vis-test".to_string()));
+        let mut page = Page::new("phantom-vis-page".to_string(), ctx);
+        page.dom = Some(obscura_dom::parse_html(html));
+
+        let refs = page.collect_dom_refs(32);
+        assert!(
+            !refs.iter().any(|r| r.accessible_name.contains("Drawer Services")),
+            "aria-hidden subtree must be skipped"
+        );
+        assert!(
+            !refs.iter().any(|r| r.accessible_name.contains("Inert Action")),
+            "inert subtree must be skipped"
+        );
+        let pe = refs.iter().find(|r| r.accessible_name.contains("Ghost Button"));
+        assert!(
+            pe.is_none_or(|r| r.bbox.is_none()),
+            "pointer-events: none control must not report clickable bbox"
+        );
+        let op = refs.iter().find(|r| r.accessible_name.contains("Invisible Button"));
+        assert!(
+            op.is_none_or(|r| r.bbox.is_none()),
+            "opacity: 0 subtree control must not report clickable bbox"
+        );
+        let real = refs
+            .iter()
+            .find(|r| r.accessible_name.contains("Book Now"))
+            .expect("visible real button must be present");
+        assert!(
+            real.bbox.is_some(),
+            "visible button with decorative aria-hidden child must keep bbox"
+        );
+    }
+
+    #[cfg(feature = "layout")]
+    #[tokio::test]
+    async fn dispatch_pointer_click_activates_hashchange_blank_popup_label_and_shadow_link() {
+        use super::PointerEventInput;
+
+        let html = r##"<!doctype html><html><head><style>
+            * { margin: 0; padding: 0; }
+            a, label, #host { display: block; width: 160px; height: 40px; }
+            #agree-cb { display: block; width: 20px; height: 20px; }
+        </style></head><body>
+            <a id="hash-link" href="#step2">Go Step 2</a>
+            <a id="blank-link" href="https://partner.example/book" target="_blank">Partner Book</a>
+            <label id="agree-label" for="agree-cb">Agree Terms</label>
+            <input id="agree-cb" type="checkbox">
+            <div id="host"></div>
+            <div id="step2" style="margin-top:900px;height:40px">Step 2</div>
+            <script>
+                window.__hashes = [];
+                window.addEventListener('hashchange', function() { window.__hashes.push(location.hash); });
+                var host = document.getElementById('host');
+                var sr = host.attachShadow({ mode: 'open' });
+                sr.innerHTML = '<a id="shadow-hash" href="#shadow-open" style="display:block;width:160px;height:40px"><span id="inner-span">Shadow Open</span></a>';
+            </script>
+        </body></html>"##;
+        let (url, handle) = spawn_test_html(html).await;
+        let ctx = Arc::new(BrowserContext::with_storage_and_network(
+            "click-act-test".to_string(),
+            None,
+            false,
+            None,
+            None,
+            true,
+        ));
+        let mut page = Page::new("click-act-page".to_string(), ctx);
+        page.navigate(&url).await.expect("navigate");
+        handle.abort();
+
+        // 1. Hash link dispatches hashchange
+        let r1 = page.dispatch_pointer_event(PointerEventInput::click(40.0, 20.0));
+        assert!(r1.dispatched);
+        let _ = page.wait_for_quiescence(15, 250).await;
+        let hashes = page.evaluate("JSON.stringify(window.__hashes)");
+        assert!(
+            hashes.as_str().is_some_and(|s| s.contains("#step2")),
+            "expected #step2 hashchange, got {hashes:?}"
+        );
+        let _ = page.evaluate("window.scrollTo(0, 0)");
+
+        // 2. target="_blank" queues popup via window.open
+        let r2 = page.dispatch_pointer_event(PointerEventInput::click(40.0, 60.0));
+        assert!(r2.dispatched);
+        let popups = page.take_pending_popups();
+        assert_eq!(popups.len(), 1, "target=_blank link must queue window.open popup");
+        assert!(popups[0].url.contains("partner.example/book"));
+
+        // 3. <label for="agree-cb"> toggles checkbox
+        let r3 = page.dispatch_pointer_event(PointerEventInput::click(40.0, 100.0));
+        assert!(r3.dispatched);
+        let checked = page.evaluate("document.getElementById('agree-cb').checked");
+        assert_eq!(checked.as_bool(), Some(true), "clicking label must toggle checkbox");
+
+        // 4. Shadow DOM nested span inside <a href="#shadow-open"> activates via closestComposed
+        let r4 = page.dispatch_pointer_event(PointerEventInput::click(40.0, 160.0));
+        assert!(r4.dispatched);
+        let _ = page.wait_for_quiescence(15, 250).await;
+        let hashes2 = page.evaluate("JSON.stringify(window.__hashes)");
+        assert!(
+            hashes2.as_str().is_some_and(|s| s.contains("#shadow-open")),
+            "expected #shadow-open hashchange from shadow DOM link, got {hashes2:?}"
         );
     }
 }

@@ -617,8 +617,47 @@ impl DomLayout {
     ///   box (`< 1px`), falls back to the union of its visible descendants' rects.
     pub fn effective_rect(&self, tree: &DomTree, id: NodeId) -> Option<Rect> {
         let style = self.styles.get(&id);
-        if style.is_some_and(|s| s.display == crate::Display::None) {
+        if style.is_some_and(|s| {
+            s.display == crate::Display::None
+                || s.pointer_events_none == Some(true)
+                || s.opacity.is_some_and(|o| o <= 0.0)
+        }) {
             return None;
+        }
+        // Reject controls inside `inert`, `aria-hidden="true"`, or `opacity: 0`
+        // subtrees (e.g. collapsed mobile drawers or invisible overlays).
+        let mut anc = Some(id);
+        let mut hops = 0usize;
+        while let Some(cur) = anc {
+            if hops > 256 {
+                break;
+            }
+            hops += 1;
+            if cur != id
+                && self
+                    .styles
+                    .get(&cur)
+                    .is_some_and(|s| s.opacity.is_some_and(|o| o <= 0.0))
+            {
+                return None;
+            }
+            let hidden_by_attr = tree
+                .with_node(cur, |n| {
+                    if let obscura_dom::tree::NodeData::Element { attrs, .. } = &n.data {
+                        attrs.iter().any(|a| {
+                            a.name.local.as_ref().eq_ignore_ascii_case("inert")
+                                || (a.name.local.as_ref().eq_ignore_ascii_case("aria-hidden")
+                                    && a.value.trim().eq_ignore_ascii_case("true"))
+                        })
+                    } else {
+                        false
+                    }
+                })
+                .unwrap_or(false);
+            if hidden_by_attr {
+                return None;
+            }
+            anc = rendered_parent(tree, cur);
         }
 
         let clip_rect = |node: NodeId, r: Rect| -> Option<Rect> {
