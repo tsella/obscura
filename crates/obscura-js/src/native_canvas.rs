@@ -387,6 +387,7 @@ const WEBGL_TIMEOUT: Duration = Duration::from_secs(5);
 
 pub(crate) const fn declarations() -> &'static [deno_core::OpDecl] {
     const OPS: &[deno_core::OpDecl] = &[
+        op_native_webgl_available(),
         op_native_webgl_create(),
         op_native_webgl_execute(),
         op_native_webgl_present(),
@@ -825,6 +826,13 @@ fn synchronize_size(shared: &crate::ops::SharedState, node: NodeId) -> Result<()
     Ok(())
 }
 
+#[deno_core::op2(fast)]
+fn op_native_webgl_available() -> bool {
+    std::env::var("OBSCURA_WEBGL_ENABLE").as_deref() == Ok("1")
+        && std::env::var_os("OBSCURA_WEBGL_HELPER").is_some_and(|p| !p.is_empty())
+        && std::env::var_os("OBSCURA_WEBGL_RUNTIME_DIR").is_some_and(|p| !p.is_empty())
+}
+
 #[deno_core::op2]
 #[serde]
 fn op_native_webgl_create(
@@ -849,8 +857,20 @@ fn op_native_webgl_create(
         };
         let require_hardware = flag("failIfMajorPerformanceCaveat", false);
         if require_hardware {
+            #[cfg(target_os = "macos")]
             ensure!(
-                matches!(std::env::var("OBSCURA_WEBGL_BACKEND").as_deref(), Ok("auto" | "radv")),
+                !matches!(
+                    std::env::var("OBSCURA_WEBGL_BACKEND").as_deref(),
+                    Ok("software")
+                ),
+                "software graphics backend"
+            );
+            #[cfg(not(target_os = "macos"))]
+            ensure!(
+                matches!(
+                    std::env::var("OBSCURA_WEBGL_BACKEND").as_deref(),
+                    Ok("auto" | "radv")
+                ),
                 "software graphics backend"
             );
         }

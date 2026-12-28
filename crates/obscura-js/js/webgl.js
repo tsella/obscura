@@ -2306,6 +2306,13 @@ const __obscuraCreateWebGL = (() => {
   __obscuraInitializeWebGL = () => {
     // Native bindings use V8's intrinsic; unmigrated JavaScript retains its actual source.
     /* NATIVE_FUNCTION_INTRINSIC */
+    if (typeof ops.op_native_webgl_available === 'function') {
+      Object.defineProperty(globalThis, '__obscura_nativeWebGLAvailable', {
+        get() { return !!ops.op_native_webgl_available(); },
+        enumerable: false,
+        configurable: true,
+      });
+    }
     const bind = ops.op_native_webgl_bind_function;
     const install = (prototype, names, arities = {}) => {
       for (const name of names) {

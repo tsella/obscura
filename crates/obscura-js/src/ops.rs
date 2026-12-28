@@ -218,10 +218,10 @@ pub(crate) struct CanvasBackingSurface {
     pub pixels: CanvasPixels,
 }
 
-#[cfg(all(feature = "render", not(all(feature = "native-webgl", target_os = "linux"))))]
+#[cfg(all(feature = "render", not(all(feature = "native-webgl", unix))))]
 pub(crate) type CanvasPixels = JsBuffer;
 
-#[cfg(all(feature = "native-webgl", target_os = "linux"))]
+#[cfg(all(feature = "native-webgl", unix))]
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) enum TrackedGlObject {
     Texture(u32),
@@ -229,7 +229,7 @@ pub(crate) enum TrackedGlObject {
     Sync(u32),
 }
 
-#[cfg(all(feature = "native-webgl", target_os = "linux"))]
+#[cfg(all(feature = "native-webgl", unix))]
 pub(crate) enum CanvasPixels {
     JavaScript(JsBuffer),
     Native {
@@ -244,7 +244,7 @@ pub(crate) enum CanvasPixels {
     },
 }
 
-#[cfg(all(feature = "native-webgl", target_os = "linux"))]
+#[cfg(all(feature = "native-webgl", unix))]
 impl AsRef<[u8]> for CanvasPixels {
     fn as_ref(&self) -> &[u8] {
         match self {
@@ -935,7 +935,7 @@ impl ObscuraState {
             self.canvas_text_cache = None;
         }
         self.current_script = None;
-        #[cfg(all(feature = "native-webgl", target_os = "linux"))]
+        #[cfg(all(feature = "native-webgl", unix))]
         self.discard_native_canvases();
         if let Some(cache) = self.form_cache_buffer.as_mut() {
             let mut publisher = cache.publisher.lock().expect("form cache backing storage poisoned");
@@ -1657,14 +1657,14 @@ fn next_cdp_frame_backend_id() -> Option<i32> {
 }
 
 impl RealmStates {
-    #[cfg(all(feature = "native-webgl", target_os = "linux"))]
+    #[cfg(all(feature = "native-webgl", unix))]
     pub(crate) fn discard_native_canvases(&self) {
         for (_, _, state) in &self.entries {
             state.borrow_mut().discard_native_canvases();
         }
     }
 
-    #[cfg(all(feature = "native-webgl", target_os = "linux"))]
+    #[cfg(all(feature = "native-webgl", unix))]
     pub(crate) fn native_canvas_usage_excluding(&self, root: &SharedState) -> (usize, usize) {
         self.entries.iter().filter(|(_, _, state)| !Rc::ptr_eq(root, state))
             .fold((0, 0), |(count, bytes), (_, _, state)| {
@@ -1834,7 +1834,7 @@ impl RealmStates {
 
     fn retire_frame(&mut self, frame_id: u32) {
         self.cancel_frame_timers(frame_id);
-        #[cfg(all(feature = "native-webgl", target_os = "linux"))]
+        #[cfg(all(feature = "native-webgl", unix))]
         if let Some(state) = self.by_frame_id(frame_id) {
             state.borrow_mut().discard_native_canvases();
         }
@@ -1849,7 +1849,7 @@ impl RealmStates {
     fn retire_frame_contexts(&mut self, ids: &std::collections::HashSet<u32>) {
         for id in ids {
             if let Some(context) = self.frame_contexts.remove(id) {
-                #[cfg(all(feature = "native-webgl", target_os = "linux"))]
+                #[cfg(all(feature = "native-webgl", unix))]
                 if let Some(state) = context.frame_id.and_then(|id| self.by_frame_id(id)) {
                     state.borrow_mut().discard_native_canvases();
                 }
@@ -4980,7 +4980,7 @@ fn op_dom_inner(shared: SharedState, cmd: String, arg1: String, arg2: String) ->
         // the prepared render. The next relevant mutation invalidates once;
         // subsequent writes are coalesced until geometry is read again.
         let mut state = shared.borrow_mut();
-        #[cfg(all(feature = "native-webgl", target_os = "linux"))]
+        #[cfg(all(feature = "native-webgl", unix))]
         state.reset_native_canvas_for_attribute(&cmd, &arg1, &arg2);
         let impact = state
             .dom
@@ -12277,7 +12277,7 @@ fn op_canvas_register_surface(
     let shared = frame_state(state, frame_id);
     let mut state = shared.borrow_mut();
     let node = NodeId::new(nid);
-    #[cfg(all(feature = "native-webgl", target_os = "linux"))]
+    #[cfg(all(feature = "native-webgl", unix))]
     if state.canvas_surfaces.get(&node).is_some_and(|surface| matches!(surface.pixels, CanvasPixels::Native { .. })) {
         return false;
     }
@@ -12307,7 +12307,7 @@ fn op_canvas_register_surface(
     if retained_bytes.is_none_or(|bytes| bytes > MAX_CANVAS_SURFACE_BYTES) {
         return false;
     }
-    #[cfg(all(feature = "native-webgl", target_os = "linux"))]
+    #[cfg(all(feature = "native-webgl", unix))]
     let pixels = CanvasPixels::JavaScript(pixels);
     state.canvas_surfaces.insert(
         node,
@@ -12578,9 +12578,9 @@ pub fn build_extension() -> Extension {
         op_set_focused(),
         op_begin_render_task(),
     ];
-    #[cfg(all(feature = "native-webgl", target_os = "linux"))]
+    #[cfg(all(feature = "native-webgl", unix))]
     const WEBGL: &[OpDecl] = crate::runtime::native_canvas::declarations();
-    #[cfg(not(all(feature = "native-webgl", target_os = "linux")))]
+    #[cfg(not(all(feature = "native-webgl", unix)))]
     const WEBGL: &[OpDecl] = &[];
     #[cfg(all(feature = "layout", not(feature = "render")))]
     const LAYOUT: &[OpDecl] = &[
@@ -12667,7 +12667,7 @@ fn extension_uses_static_declarations_in_registration_order() {
     assert_eq!(ops.last().unwrap().name, "op_frame_preload_scripts");
     assert_eq!(ops.iter().any(|op| op.name == "op_layout_metrics"), cfg!(feature = "render"));
     assert_eq!(ops.iter().any(|op| op.name == "op_native_webgl_create"),
-        cfg!(all(feature = "native-webgl", target_os = "linux")));
+        cfg!(all(feature = "native-webgl", unix)));
 }
 
 #[cfg(feature = "render")]
