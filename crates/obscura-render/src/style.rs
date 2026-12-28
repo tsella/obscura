@@ -423,6 +423,31 @@ pub(crate) struct ParsedDecl {
     pub has_var: bool,
 }
 
+/// Parse CSS `cursor` into an authored `pointer` override (`Some(Some(true))`
+/// for `pointer` or a fallback list ending in `pointer`, `Some(None)` for
+/// `inherit`/`unset`, `Some(Some(false))` for other valid CSS cursor keywords
+/// and `initial`/`revert*`, or `None` for invalid tokens).
+fn parse_cursor_pointer(value: &str) -> Option<Option<bool>> {
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let lower = ascii_lower_cow(trimmed);
+    let candidate = lower.rsplit(',').next().map(str::trim).unwrap_or("");
+    match candidate {
+        "pointer" => Some(Some(true)),
+        "inherit" | "unset" if !lower.contains(',') => Some(None),
+        "initial" | "revert" | "revert-layer" if !lower.contains(',') => Some(Some(false)),
+        "auto" | "default" | "none" | "context-menu" | "help" | "progress" | "wait"
+        | "cell" | "crosshair" | "text" | "vertical-text" | "alias" | "copy" | "move"
+        | "no-drop" | "not-allowed" | "grab" | "grabbing" | "e-resize" | "n-resize"
+        | "ne-resize" | "nw-resize" | "s-resize" | "se-resize" | "sw-resize" | "w-resize"
+        | "ew-resize" | "ns-resize" | "nesw-resize" | "nwse-resize" | "col-resize"
+        | "row-resize" | "all-scroll" | "zoom-in" | "zoom-out" => Some(Some(false)),
+        _ => None,
+    }
+}
+
 /// Parse a declaration block once into normal and `!important` declaration
 /// lists. Standard property names are ASCII-lowercased at parse time so
 /// cascade application avoids per-element splitting and lowercasing.
@@ -1901,6 +1926,11 @@ fn apply_value(style: &mut LayoutStyle, name: &str, value: &str) {
         "pointer-events" => {
             if let Some(parsed) = parse_pointer_events_none(value) {
                 style.pointer_events_none = parsed;
+            }
+        }
+        "cursor" => {
+            if let Some(parsed) = parse_cursor_pointer(value) {
+                style.cursor_pointer = parsed;
             }
         }
         "opacity" => {

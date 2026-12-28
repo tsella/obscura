@@ -567,6 +567,13 @@ impl DomLayout {
 
     /// Returns `true` when `id` or an enclosing ancestor is `position: fixed`
     /// (with no intervening positioning containing block such as a CSS transform).
+    /// Returns `true` when `id` computes to CSS `cursor: pointer`.
+    pub fn is_cursor_pointer(&self, id: NodeId) -> bool {
+        self.styles
+            .get(&id)
+            .is_some_and(|s| s.cursor_pointer == Some(true))
+    }
+
     pub fn is_viewport_fixed(&self, tree: &DomTree, id: NodeId) -> bool {
         let mut cur = Some(id);
         let mut hops = 0usize;
@@ -744,9 +751,14 @@ impl DomLayout {
                     .and_then(|p| self.styles.get(&p))
                     .is_none_or(|s| !s.computed_visibility_hidden);
                 if parent_vis {
+                    let text_clip_node = if self.clip_rects.contains_key(&cur) {
+                        cur
+                    } else {
+                        id
+                    };
                     for (r, _) in runs {
                         let mr = self.map_node_rect(id, *r);
-                        if let Some(cr) = clip_rect(id, mr) {
+                        if let Some(cr) = clip_rect(text_clip_node, mr) {
                             union = Some(match union {
                                 Some(a) => a.union(&cr),
                                 None => cr,
@@ -6769,6 +6781,7 @@ fn layout_dom_once(
             legacy_center: bool,
             visibility_hidden: bool,
             pointer_events_none: bool,
+            cursor_pointer: bool,
             has_zero_opacity: bool,
             list_style: crate::ListStyle,
             line_height: crate::LineHeight,
@@ -6838,6 +6851,7 @@ fn layout_dom_once(
                     legacy_center: false,
                     visibility_hidden: false,
                     pointer_events_none: false,
+                    cursor_pointer: false,
                     has_zero_opacity: false,
                     // CSS initial value of list-style-type.
                     list_style: crate::ListStyle::Disc,
@@ -7607,6 +7621,10 @@ fn layout_dom_once(
                 match style.pointer_events_none {
                     Some(value) => inh.pointer_events_none = value,
                     None => style.pointer_events_none = Some(inh.pointer_events_none),
+                }
+                match style.cursor_pointer {
+                    Some(value) => inh.cursor_pointer = value,
+                    None => style.cursor_pointer = Some(inh.cursor_pointer),
                 }
                 inh.has_zero_opacity |= style.opacity.is_some_and(|value| value <= 0.0);
                 style.effectively_invisible = inh.visibility_hidden || inh.has_zero_opacity;
@@ -27673,5 +27691,32 @@ mod tests {
         assert!(rect.width >= 100.0 && rect.height >= 30.0);
         assert!(laid.effective_rect(&tree, hidden_btn).is_none());
         assert!(laid.effective_rect(&tree, drawer_link).is_none());
+    }
+
+    #[test]
+    fn effective_rect_clips_text_inside_zero_height_overflow_hidden_element() {
+        let html = r#"<!doctype html>
+            <style>
+              body { margin: 0; }
+              #collapsed { display: block; height: 0; overflow: hidden; }
+              #pointer-card { display: block; width: 200px; height: 80px; cursor: pointer; }
+              #pointer-reset { cursor: default; }
+            </style>
+            <a id="collapsed" href="/hidden">Collapsed text</a>
+            <div id="pointer-card"><span id="pointer-child">Card</span><span id="pointer-reset">Plain</span></div>"#;
+        let tree = parse_html(html);
+        let laid = layout_dom(&tree, (800.0, 600.0));
+
+        let collapsed = tree.get_element_by_id("collapsed").unwrap();
+        assert!(
+            laid.effective_rect(&tree, collapsed).is_none(),
+            "zero-height overflow:hidden link must clip its own child text runs"
+        );
+        let card = tree.get_element_by_id("pointer-card").unwrap();
+        let child = tree.get_element_by_id("pointer-child").unwrap();
+        let reset = tree.get_element_by_id("pointer-reset").unwrap();
+        assert!(laid.is_cursor_pointer(card));
+        assert!(laid.is_cursor_pointer(child));
+        assert!(!laid.is_cursor_pointer(reset));
     }
 }

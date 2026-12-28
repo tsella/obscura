@@ -16810,7 +16810,6 @@ globalThis.HTMLTemplateElement = Element;
 // nested slots with a work list and falls back to a slot's own slottable
 // children. Limits: manual slot assignment (`slotAssignment: "manual"`,
 // `slot.assign()`) assigns nothing (fallback only); no `slotchange` events.
-let _manualSlotHosts;
 function _assignedSlot(receiver, kind, memberName) {
   if (!receiver || typeof receiver !== 'object') throw new TypeError('Illegal invocation');
   const nid = receiver._nid;
@@ -16822,7 +16821,6 @@ function _assignedSlot(receiver, kind, memberName) {
   const slot = +_dom("assigned_slot", nid, kind);
   if (slot === -2) throw new TypeError('Illegal invocation');
   if (slot < 0) return null;
-  if (_manualSlotHosts && _manualSlotHosts.has(_nodeCacheGet(_domLink(nid, 0)))) return null;
   return _wrap(slot);
 }
 for (const proto of [Element.prototype, Text.prototype]) {
@@ -16832,8 +16830,6 @@ for (const proto of [Element.prototype, Text.prototype]) {
 function _slotDirectAssigned(slot) {
   const ids = _domParse("assigned_nodes", slot._nid);
   if (ids === null || ids === undefined) return null; // not an HTML slot in a shadow tree
-  const root = slot.getRootNode();
-  if (root instanceof ShadowRoot && root.slotAssignment === 'manual') return [];
   return ids.map(_wrap).filter(Boolean);
 }
 function _slotFallbackChildren(slot) {
@@ -16863,6 +16859,17 @@ globalThis.HTMLSlotElement = class HTMLSlotElement extends Element {
   set name(v) { this.setAttribute('name', String(v)); }
   assignedNodes(options) { return _slotAssignedNodes(this, !!(options && options.flatten)); }
   assignedElements(options) { return this.assignedNodes(options).filter(n => n.nodeType === 1); }
+  assign(...nodes) {
+    const ids = [];
+    for (let i = 0; i < nodes.length; i++) {
+      const n = nodes[i];
+      if (!n || typeof n !== 'object' || (n.nodeType !== 1 && n.nodeType !== 3) || _nodeCacheGet(n._nid) !== n) {
+        throw new TypeError("Failed to execute 'assign' on 'HTMLSlotElement': parameter is not of type 'Element or Text'.");
+      }
+      ids.push(n._nid);
+    }
+    _dom("slot_assign", this._nid, ids.join(","));
+  }
 };
 globalThis.HTMLDataListElement = Element;
 globalThis.HTMLFieldSetElement = Element;
@@ -21211,7 +21218,7 @@ Element.prototype.attachShadow = function attachShadow(opts) {
     throw new DOMException('Failed to execute attachShadow on Element: this element does not support attachShadow', 'NotSupportedError');
   }
   const shadow = new ShadowRoot(rootNid, this, opts);
-  if (shadow._slotAssignment === 'manual') (_manualSlotHosts ??= new WeakSet()).add(this);
+  if (shadow._slotAssignment === 'manual') _dom("shadow_slot_assignment", rootNid, "manual");
   _treeMutationEpoch++;
   shadow._treeDetachedExact = false;
   shadow._treeParent = null;

@@ -390,6 +390,96 @@ fn tree_has_shadow_dom(dom: &DomTree) -> bool {
     false
 }
 
+#[inline]
+fn is_container_tag_raw(tag: &str) -> bool {
+    tag.eq_ignore_ascii_case("html")
+        || tag.eq_ignore_ascii_case("body")
+        || tag.eq_ignore_ascii_case("main")
+        || tag.eq_ignore_ascii_case("header")
+        || tag.eq_ignore_ascii_case("footer")
+        || tag.eq_ignore_ascii_case("nav")
+        || tag.eq_ignore_ascii_case("aside")
+        || tag.eq_ignore_ascii_case("section")
+        || tag.eq_ignore_ascii_case("form")
+        || tag.eq_ignore_ascii_case("ul")
+        || tag.eq_ignore_ascii_case("ol")
+        || tag.eq_ignore_ascii_case("table")
+        || tag.eq_ignore_ascii_case("tbody")
+        || tag.eq_ignore_ascii_case("thead")
+        || tag.eq_ignore_ascii_case("tfoot")
+        || tag.eq_ignore_ascii_case("tr")
+        || tag.eq_ignore_ascii_case("dialog")
+}
+
+fn has_emitted_ancestor(
+    dom: &DomTree,
+    id: NodeId,
+    emitted: &std::collections::HashSet<NodeId>,
+) -> bool {
+    let mut cur = dom.with_node(id, |n| n.parent).flatten();
+    let mut hops = 0usize;
+    while let Some(node) = cur {
+        if hops > 128 {
+            break;
+        }
+        hops += 1;
+        if emitted.contains(&node) {
+            return true;
+        }
+        if let Some(info) = dom.shadow_root_info(node) {
+            cur = Some(info.host);
+            continue;
+        }
+        cur = dom.with_node(node, |n| n.parent).flatten();
+    }
+    false
+}
+
+fn has_interactive_descendant(dom: &DomTree, id: NodeId) -> bool {
+    let mut stack = Vec::with_capacity(16);
+    if let Some(last) = dom.with_node(id, |n| n.last_child).flatten() {
+        push_children_rev(dom, Some(last), &mut stack);
+    }
+    if let Some(sr) = dom.shadow_root(id) {
+        stack.push(sr);
+    }
+    let mut visited = 0usize;
+    while let Some(cur) = stack.pop() {
+        visited += 1;
+        if visited > 128 {
+            return true;
+        }
+        let Some(node) = dom.borrow_node(cur) else {
+            continue;
+        };
+        let last_child = match &node.data {
+            NodeData::Element { name, attrs, .. } => {
+                let tag = name.local.as_ref();
+                if tag.eq_ignore_ascii_case("script")
+                    || tag.eq_ignore_ascii_case("style")
+                    || tag.eq_ignore_ascii_case("noscript")
+                    || tag.eq_ignore_ascii_case("template")
+                    || has_attr_raw(attrs, "hidden")
+                    || has_attr_raw(attrs, "inert")
+                {
+                    None
+                } else if is_interactive_element_raw(tag, attrs) {
+                    return true;
+                } else {
+                    node.last_child
+                }
+            }
+            _ => node.last_child,
+        };
+        drop(node);
+        if let Some(sr) = dom.shadow_root(cur) {
+            stack.push(sr);
+        }
+        push_children_rev(dom, last_child, &mut stack);
+    }
+    false
+}
+
 #[allow(clippy::too_many_arguments)]
 fn collect_dom_refs_from_tree(
     dom: &DomTree,
@@ -397,10 +487,12 @@ fn collect_dom_refs_from_tree(
     max_refs: usize,
     #[cfg(feature = "layout")] layout_ref: &obscura_render::DomLayout,
     #[cfg(feature = "layout")] scroll_offset: (f32, f32),
+    #[cfg(feature = "layout")] viewport: (f32, f32),
     results: &mut Vec<DomRefInfo>,
 ) {
     let mut label_map: HashMap<String, String> = HashMap::new();
     let mut pending_labels: Vec<(usize, String)> = Vec::new();
+    let mut emitted_nodes: std::collections::HashSet<NodeId> = std::collections::HashSet::new();
     let mut stack: Vec<NodeId> = Vec::with_capacity(64);
     stack.push(dom.document());
 
@@ -418,6 +510,7 @@ fn collect_dom_refs_from_tree(
                 || tag_raw.eq_ignore_ascii_case("style")
                 || tag_raw.eq_ignore_ascii_case("noscript")
                 || tag_raw.eq_ignore_ascii_case("template")
+                || has_attr_raw(attrs, "hidden")
                 || has_attr_raw(attrs, "inert")
                 || attr_value_raw(attrs, "aria-hidden")
                     .is_some_and(|v| v.trim().eq_ignore_ascii_case("true"))
@@ -434,7 +527,79 @@ fn collect_dom_refs_from_tree(
                     }
                 }
             }
-            if results.len() < max_refs && is_interactive_element_raw(tag_raw, attrs) {
+            let native_interactive = is_interactive_element_raw(tag_raw, attrs);
+            let fallback_clickable = if !native_interactive
+                && results.len() < max_refs
+                && !is_container_tag_raw(tag_raw)
+            {
+                let has_trigger = has_attr_raw(attrs, "onclick")
+                    || tag_raw.eq_ignore_ascii_case("a")
+                    || {
+                        #[cfg(feature = "layout")]
+                        {
+                            layout_ref.is_cursor_pointer(id)
+                        }
+                        #[cfg(not(feature = "layout"))]
+                        {
+                            false
+                        }
+                    };
+                has_trigger
+                    && !has_emitted_ancestor(dom, id, &emitted_nodes)
+                    && !has_interactive_descendant(dom, id)
+            } else {
+                false
+            };
+
+            if results.len() < max_refs && (native_interactive || fallback_clickable) {
+                #[cfg(feature = "layout")]
+                let bbox = layout_ref.effective_rect(dom, id).and_then(|r| {
+                    let fixed = layout_ref.is_viewport_fixed(dom, id);
+                    let x = if fixed { r.x } else { r.x - scroll_offset.0 };
+                    let y = if fixed { r.y } else { r.y - scroll_offset.1 };
+                    let b = DomBoundingBox {
+                        x: f64::from(x),
+                        y: f64::from(y),
+                        width: f64::from(r.width),
+                        height: f64::from(r.height),
+                    };
+                    // Permanently off-viewport `position: fixed` elements (e.g.
+                    // closed slide-out side drawers) cannot be scrolled into
+                    // view and must not be exposed as visible click targets.
+                    if fixed
+                        && (b.x + b.width <= 0.0
+                            || b.x >= f64::from(viewport.0)
+                            || b.y + b.height <= 0.0
+                            || b.y >= f64::from(viewport.1))
+                    {
+                        None
+                    } else {
+                        Some(b)
+                    }
+                });
+                #[cfg(not(feature = "layout"))]
+                let bbox = None;
+
+                if fallback_clickable {
+                    #[cfg(feature = "layout")]
+                    let compact_ok = bbox.as_ref().is_some_and(|b| {
+                        let vp_area = (f64::from(viewport.0) * f64::from(viewport.1)).max(1.0);
+                        b.width <= 640.0
+                            && b.height <= 320.0
+                            && (b.width * b.height) < (vp_area * 0.50)
+                    });
+                    #[cfg(not(feature = "layout"))]
+                    let compact_ok = true;
+                    if !compact_ok {
+                        drop(node);
+                        if let Some(sr) = dom.shadow_root(id) {
+                            stack.push(sr);
+                        }
+                        push_children_rev(dom, last_child, &mut stack);
+                        continue;
+                    }
+                }
+
                 let tag = if tag_raw.bytes().any(|b| b.is_ascii_uppercase()) {
                     tag_raw.to_ascii_lowercase()
                 } else {
@@ -444,7 +609,17 @@ fn collect_dom_refs_from_tree(
                     .map(str::trim)
                     .filter(|r| !r.is_empty())
                     .map(|r| r.to_ascii_lowercase())
-                    .unwrap_or_else(|| implicit_role_raw(tag_raw, attrs).to_string());
+                    .unwrap_or_else(|| {
+                        if fallback_clickable {
+                            if tag == "a" {
+                                "link".to_string()
+                            } else {
+                                "button".to_string()
+                            }
+                        } else {
+                            implicit_role_raw(tag_raw, attrs).to_string()
+                        }
+                    });
                 let aria_label = attr_value_raw(attrs, "aria-label")
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
@@ -464,7 +639,7 @@ fn collect_dom_refs_from_tree(
                     aria_label.is_none() && label_text.is_none() && element_id.is_some();
 
                 let text = if aria_label.is_none() && label_text.is_none() {
-                    collect_subtree_text(dom, id, 128)
+                    collect_subtree_text(dom, id, if fallback_clickable { 161 } else { 128 })
                 } else {
                     String::new()
                 };
@@ -475,6 +650,18 @@ fn collect_dom_refs_from_tree(
                     .or_else(|| placeholder.clone())
                     .or(title_attr)
                     .unwrap_or_default();
+
+                if fallback_clickable {
+                    let name_len = accessible_name.chars().count();
+                    if name_len == 0 || name_len > 160 {
+                        drop(node);
+                        if let Some(sr) = dom.shadow_root(id) {
+                            stack.push(sr);
+                        }
+                        push_children_rev(dom, last_child, &mut stack);
+                        continue;
+                    }
+                }
 
                 let is_password = is_password_control_raw(tag_raw, attrs);
                 let input_type = if tag == "input" {
@@ -503,21 +690,6 @@ fn collect_dom_refs_from_tree(
                     || attr_value_raw(attrs, "aria-disabled")
                         .is_some_and(|v| v.eq_ignore_ascii_case("true"));
 
-                #[cfg(feature = "layout")]
-                let bbox = layout_ref.effective_rect(dom, id).map(|r| {
-                    let fixed = layout_ref.is_viewport_fixed(dom, id);
-                    let x = if fixed { r.x } else { r.x - scroll_offset.0 };
-                    let y = if fixed { r.y } else { r.y - scroll_offset.1 };
-                    DomBoundingBox {
-                        x: f64::from(x),
-                        y: f64::from(y),
-                        width: f64::from(r.width),
-                        height: f64::from(r.height),
-                    }
-                });
-                #[cfg(not(feature = "layout"))]
-                let bbox = None;
-
                 let idx = results.len();
                 if needs_forward_label {
                     if let Some(eid) = element_id {
@@ -525,6 +697,7 @@ fn collect_dom_refs_from_tree(
                     }
                 }
 
+                emitted_nodes.insert(id);
                 results.push(DomRefInfo {
                     node_id: id.index() as u64,
                     frame_index,
@@ -656,6 +829,8 @@ impl Page {
                 layout_ref,
                 #[cfg(feature = "layout")]
                 main_scroll,
+                #[cfg(feature = "layout")]
+                viewport,
                 &mut results,
             );
         };
@@ -683,6 +858,8 @@ impl Page {
                     &frame_layout,
                     #[cfg(feature = "layout")]
                     (0.0, 0.0),
+                    #[cfg(feature = "layout")]
+                    viewport,
                     &mut results,
                 );
             });
@@ -1959,5 +2136,117 @@ mod tests {
         assert!(res.dispatched);
         assert_eq!(res.hit_node_id, Some(btn_id));
         assert_eq!(page.evaluate("window.__clicked === true").as_bool(), Some(true));
+    }
+
+    #[cfg(feature = "layout")]
+    #[tokio::test]
+    async fn manual_slot_assign_cursor_pointer_cards_and_offviewport_fixed_drawer() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        let html: &'static str = r##"<!doctype html>
+<html>
+<head>
+<style>
+  body { margin: 0; }
+  #full-wrap { width: 1280px; height: 720px; cursor: pointer; }
+  .card { width: 240px; height: 120px; cursor: pointer; }
+  .drawer { position: fixed; top: 0; left: 2133px; width: 400px; height: 720px; }
+  .drawer a { display: block; width: 300px; height: 32px; }
+</style>
+</head>
+<body>
+  <div id="full-wrap">
+    <div id="card-a" class="card">Location Alpha</div>
+    <div id="card-b" onclick="window.__cardClicked = true" style="width:200px;height:60px">Location Beta</div>
+  </div>
+  <div class="drawer"><a id="drawer-link" href="/hidden-drawer">Offscreen Fixed Link</a></div>
+  <div id="hidden-box" hidden><button id="hidden-btn">Should Skip</button></div>
+  <div id="host"><span id="slotted-child">Slotted</span></div>
+  <script>
+    const host = document.getElementById('host');
+    const root = host.attachShadow({ mode: 'open', slotAssignment: 'manual' });
+    const slot = document.createElement('slot');
+    root.appendChild(slot);
+    const child = document.getElementById('slotted-child');
+    window.__beforeCount = slot.assignedNodes().length;
+    window.__beforeSlot = child.assignedSlot;
+    slot.assign(child);
+    window.__afterCount = slot.assignedNodes().length;
+    window.__afterMatch = child.assignedSlot === slot;
+    let threw = false;
+    try { slot.assign(123); } catch (e) { threw = e instanceof TypeError; }
+    window.__invalidThrew = threw;
+  </script>
+</body>
+</html>"##;
+        let handle = tokio::spawn(async move {
+            for _ in 0..4 {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut buf = [0u8; 2048];
+                let _ = stream.read(&mut buf).await;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    html.len(),
+                    html
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+            }
+        });
+        let url = format!("http://127.0.0.1:{port}/");
+        let ctx = Arc::new(BrowserContext::with_storage_and_network(
+            "t71-t100-tighten-test".to_string(),
+            None,
+            false,
+            None,
+            None,
+            true,
+        ));
+        let mut page = Page::new("t71-t100-page".to_string(), ctx);
+        page.navigate(&url).await.expect("navigate");
+        handle.abort();
+
+        // 1. HTMLSlotElement.prototype.assign manual slot assignment
+        assert_eq!(page.evaluate("window.__beforeCount === 0").as_bool(), Some(true));
+        assert!(page.evaluate("window.__beforeSlot").is_null());
+        assert_eq!(page.evaluate("window.__afterCount === 1").as_bool(), Some(true));
+        assert_eq!(page.evaluate("window.__afterMatch").as_bool(), Some(true));
+        assert_eq!(page.evaluate("window.__invalidThrew").as_bool(), Some(true));
+
+        // 2. Compact cursor:pointer / onclick cards exposed, full-page wrapper NOT exposed
+        let refs = page.collect_dom_refs(64);
+        assert!(
+            refs.iter()
+                .any(|r| r.accessible_name.contains("Location Alpha") && r.bbox.is_some()),
+            "compact cursor:pointer card must be exposed with bbox: {refs:?}"
+        );
+        assert!(
+            refs.iter()
+                .any(|r| r.accessible_name.contains("Location Beta") && r.bbox.is_some()),
+            "compact onclick card must be exposed with bbox: {refs:?}"
+        );
+        assert!(
+            !refs.iter().any(|r| r.bbox.as_ref().is_some_and(|b| b.width >= 1000.0)),
+            "full-page cursor:pointer wrapper must not be emitted: {refs:?}"
+        );
+
+        // 3. Permanently off-viewport position:fixed drawer has bbox == None & hidden subtree skipped
+        let drawer = refs
+            .iter()
+            .find(|r| r.accessible_name.contains("Offscreen Fixed Link"))
+            .expect("drawer link present");
+        assert!(
+            drawer.bbox.is_none(),
+            "off-viewport position:fixed drawer link must have bbox=None, got {:?}",
+            drawer.bbox
+        );
+        assert!(
+            !refs.iter().any(|r| r.accessible_name.contains("Should Skip")),
+            "hidden subtree must be skipped"
+        );
     }
 }
