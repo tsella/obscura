@@ -140,6 +140,8 @@ mod image_capability_tests {
 #[cfg(feature = "paint")]
 mod paint;
 #[cfg(feature = "paint")]
+pub(crate) mod simd_neon;
+#[cfg(feature = "paint")]
 mod table_viewport;
 #[cfg(feature = "paint")]
 mod block_viewport;
