@@ -27,7 +27,7 @@ use crate::client::{
     redirect_taints_origin, request_fetch_site, request_origin_header, request_referrer, response_too_large,
     same_site_context, serialized_request_origin, validate_cors_response, validate_request_mode,
     validate_url, CallbackRegistry, InFlightGuard, ObscuraNetError, RequestInfo, RequestMode,
-    BodyReadFailure, ResourceRequest, Response, SsrfGuardResolver,
+    BodyReadFailure, ResourceRequest, Response, SsrfGuardResolver, StealthTlsProfile,
 };
 #[cfg(feature = "stealth")]
 use crate::cookies::{CookieJar, SameSiteContext};
@@ -211,6 +211,7 @@ pub struct StealthHttpClient {
     pub extra_headers: RwLock<HashMap<String, String>>,
     pub in_flight: Arc<std::sync::atomic::AtomicU32>,
     platform: StealthPlatform,
+    tls_profile: StealthTlsProfile,
     user_agent: Option<String>,
     user_agent_hints: Option<(String, String, &'static str)>,
 }
@@ -268,12 +269,33 @@ impl StealthHttpClient {
         allow_loopback_proxy: bool,
         platform: StealthPlatform,
     ) -> Self {
+        Self::with_proxy_platform_loopback_and_profile(
+            cookie_jar,
+            proxy_url,
+            allow_private_network,
+            allow_loopback_proxy,
+            platform,
+            StealthTlsProfile::default(),
+        )
+    }
+
+    /// Builds the client with an explicit [`StealthTlsProfile`] (`Blink` or `WebKit`)
+    /// alongside proxy, platform, and loopback-proxy SSRF settings.
+    pub fn with_proxy_platform_loopback_and_profile(
+        cookie_jar: Arc<CookieJar>,
+        proxy_url: Option<&str>,
+        allow_private_network: bool,
+        allow_loopback_proxy: bool,
+        platform: StealthPlatform,
+        tls_profile: StealthTlsProfile,
+    ) -> Self {
         Self {
             client: Self::build_client(
                 proxy_url,
                 allow_private_network,
                 allow_loopback_proxy,
                 platform,
+                tls_profile,
             ),
             allow_private_network,
             allow_loopback_proxy,
@@ -285,9 +307,14 @@ impl StealthHttpClient {
             extra_headers: RwLock::new(HashMap::new()),
             in_flight: Arc::new(std::sync::atomic::AtomicU32::new(0)),
             platform,
+            tls_profile,
             user_agent: None,
             user_agent_hints: None,
         }
+    }
+
+    pub fn tls_profile(&self) -> StealthTlsProfile {
+        self.tls_profile
     }
 
     pub fn allow_loopback_proxy(&self) -> bool {
@@ -299,10 +326,15 @@ impl StealthHttpClient {
         allow_private_network: bool,
         allow_loopback_proxy: bool,
         platform: StealthPlatform,
+        tls_profile: StealthTlsProfile,
     ) -> Result<wreq::Client, ObscuraNetError> {
         let proxy = proxy_url.map(crate::client::stealth_proxy).transpose()?;
+        let wreq_profile = match tls_profile {
+            StealthTlsProfile::Blink => wreq_util::Profile::Chrome145,
+            StealthTlsProfile::WebKit => wreq_util::Profile::Safari18_3,
+        };
         let emulation_opts = wreq_util::Emulation::builder()
-            .profile(wreq_util::Profile::Chrome145)
+            .profile(wreq_profile)
             .platform(platform.wreq())
             .build();
 

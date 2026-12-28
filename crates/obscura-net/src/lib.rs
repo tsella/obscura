@@ -16,7 +16,7 @@ pub use client::{
     parse_content_disposition_attachment, reqwest_proxy, validate_proxy_url, CallbackRegistry,
     ClientHintsPolicy, ObscuraHttpClient, ObscuraNetError, RequestCallback, RequestCredentials,
     RequestInfo, RequestMode, ResourceRequest, ResourceType, Response, ResponseCallback,
-    ResponseCapturePolicy, SsrfGuardResolver, MAX_CAPTURED_POST_DATA_BYTES,
+    ResponseCapturePolicy, SsrfGuardResolver, StealthTlsProfile, MAX_CAPTURED_POST_DATA_BYTES,
 };
 pub use cookies::{
     canonical_domain, default_cookie_path, same_site, CookieInfo, CookieJar, SameSiteContext,

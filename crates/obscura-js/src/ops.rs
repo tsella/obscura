@@ -7541,12 +7541,13 @@ async fn fetch_url_inner(
             req = req.header("Origin", &page_origin);
         }
 
-        let (accept_language, client_hints) = match &http_client {
+        let (accept_language, custom_accept_encoding, client_hints) = match &http_client {
             Some(client) => (
                 client.accept_language.read().await.clone(),
+                client.custom_accept_encoding.read().await.clone(),
                 client.resolved_client_hints(&user_agent).await,
             ),
-            None => (String::new(), None),
+            None => (String::new(), None, None),
         };
 
         // A script destination is fetched with the headers a browser sends for
@@ -7597,12 +7598,33 @@ async fn fetch_url_inner(
                     }
                 }
             }
+            if let Some(ae) = custom_accept_encoding
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+            {
+                if !current_headers
+                    .keys()
+                    .any(|key| key.eq_ignore_ascii_case("accept-encoding"))
+                {
+                    req = req.header("Accept-Encoding", ae);
+                }
+            }
             if !accept_language.is_empty()
                 && !current_headers
                     .keys()
                     .any(|key| key.eq_ignore_ascii_case("accept-language"))
             {
                 req = req.header("Accept-Language", &accept_language);
+            }
+        } else if let Some(ae) = custom_accept_encoding
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+        {
+            if !current_headers
+                .keys()
+                .any(|key| key.eq_ignore_ascii_case("accept-encoding"))
+            {
+                req = req.header("Accept-Encoding", ae);
             }
         }
 

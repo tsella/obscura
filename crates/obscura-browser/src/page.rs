@@ -1461,12 +1461,14 @@ impl Page {
             // http://, which only works when the upstream happens to be a
             // Clash-style mixed-mode proxy and breaks plain SOCKS5 servers
             // like `ssh -ND` (#160).
-            let mut client = StealthHttpClient::with_proxy_platform_and_loopback_proxy(
+            let tls_profile = http_client.stealth_tls_profile();
+            let mut client = StealthHttpClient::with_proxy_platform_loopback_and_profile(
                 context.cookie_jar.clone(),
                 context.proxy_url.as_deref(),
                 context.allow_private_network,
                 context.allow_loopback_proxy,
                 context.stealth_platform,
+                tls_profile,
             ).with_user_agent(context.user_agent_override.clone());
             client.allow_file_access = context.allow_file_access;
             Some(Arc::new(client))
@@ -6266,6 +6268,43 @@ impl Page {
         request_id
     }
 
+    /// Sets the stealth TLS/HTTP2 emulation profile (`Blink` vs `WebKit`) on
+    /// this page's `http_client` and, when stealth transport is enabled,
+    /// rebuilds `self.stealth_client` with that profile while preserving proxy,
+    /// platform, SSRF, UA, tracker-blocking, and extra-header settings (and
+    /// resyncing `self.js` if a runtime is already attached).
+    pub fn set_stealth_tls_profile(&mut self, profile: obscura_net::StealthTlsProfile) {
+        if let Ok(mut guard) = self.http_client.stealth_tls_profile.try_write() {
+            *guard = profile;
+        }
+        #[cfg(feature = "stealth")]
+        if let Some(existing) = self.stealth_client.as_ref() {
+            if existing.tls_profile() != profile {
+                let mut client = StealthHttpClient::with_proxy_platform_loopback_and_profile(
+                    existing.cookie_jar.clone(),
+                    self.context.proxy_url.as_deref(),
+                    self.context.allow_private_network,
+                    self.context.allow_loopback_proxy,
+                    existing.platform(),
+                    profile,
+                )
+                .with_user_agent(self.context.user_agent_override.clone());
+                client.allow_file_access = existing.allow_file_access;
+                client.block_trackers = existing.block_trackers;
+                if let Ok(headers) = existing.extra_headers.try_read() {
+                    if let Ok(mut dst) = client.extra_headers.try_write() {
+                        *dst = headers.clone();
+                    }
+                }
+                let updated = Arc::new(client);
+                if let Some(js) = &self.js {
+                    js.set_stealth_client(updated.clone());
+                }
+                self.stealth_client = Some(updated);
+            }
+        }
+    }
+
     /// Overrides the per-page network response-body retention limits without
     /// mutating process-wide environment variables. Passing `(0, 0)` (or either
     /// limit `0`) disables retaining raw response bodies in `Page` memory and
@@ -7083,6 +7122,50 @@ mod tests {
         server.await.unwrap();
         assert!(result.unwrap_err().to_string().contains("deadline"));
         assert_eq!(page.lifecycle, crate::lifecycle::LifecycleState::Failed);
+    }
+
+    #[cfg(feature = "stealth")]
+    #[tokio::test(flavor = "current_thread")]
+    async fn set_stealth_tls_profile_rebuilds_stealth_client_and_preserves_settings() {
+        let context = std::sync::Arc::new(crate::BrowserContext::with_storage_and_network(
+            "stealth-tls-profile".into(),
+            None,
+            true,
+            None,
+            None,
+            true,
+        ));
+        let mut page = super::Page::new("stealth-tls-p1".into(), context.clone());
+        assert_eq!(
+            page.stealth_client.as_ref().expect("stealth client").tls_profile(),
+            obscura_net::StealthTlsProfile::Blink
+        );
+        page.stealth_client
+            .as_ref()
+            .expect("stealth client")
+            .extra_headers
+            .write()
+            .await
+            .insert("x-custom-parity".to_string(), "1".to_string());
+
+        page.set_stealth_tls_profile(obscura_net::StealthTlsProfile::WebKit);
+        assert_eq!(
+            page.http_client.stealth_tls_profile(),
+            obscura_net::StealthTlsProfile::WebKit
+        );
+        let updated = page.stealth_client.as_ref().expect("updated stealth client");
+        assert_eq!(updated.tls_profile(), obscura_net::StealthTlsProfile::WebKit);
+        assert_eq!(
+            updated.extra_headers.read().await.get("x-custom-parity").map(String::as_str),
+            Some("1")
+        );
+
+        // Subsequent pages created from the same context inherit the updated profile on Page::new.
+        let page2 = super::Page::new("stealth-tls-p2".into(), context);
+        assert_eq!(
+            page2.stealth_client.as_ref().expect("page2 stealth client").tls_profile(),
+            obscura_net::StealthTlsProfile::WebKit
+        );
     }
 
     #[tokio::test(flavor = "current_thread")]

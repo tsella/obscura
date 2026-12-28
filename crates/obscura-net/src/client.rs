@@ -1255,6 +1255,14 @@ async fn read_reqwest_body_into(
     Ok(())
 }
 
+/// Transport TLS/HTTP2 emulation engine family for stealth clients.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum StealthTlsProfile {
+    #[default]
+    Blink,
+    WebKit,
+}
+
 /// Controls whether and how `Sec-CH-UA*` Client Hint headers are emitted on
 /// HTTP requests.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -1306,6 +1314,7 @@ pub struct ObscuraHttpClient {
     /// `"gzip, deflate, br, zstd"`), inserted before `Accept-Language`.
     pub custom_accept_encoding: RwLock<Option<String>>,
     pub client_hints_policy: RwLock<ClientHintsPolicy>,
+    pub stealth_tls_profile: RwLock<StealthTlsProfile>,
     accepted_client_hints: RwLock<HashMap<String, Vec<String>>>,
     pub extra_headers: RwLock<HashMap<String, String>>,
     pub interceptor: RwLock<Option<Box<dyn RequestInterceptor + Send + Sync>>>,
@@ -1609,6 +1618,7 @@ impl ObscuraHttpClient {
             custom_accept: RwLock::new(None),
             custom_accept_encoding: RwLock::new(None),
             client_hints_policy: RwLock::new(ClientHintsPolicy::Auto),
+            stealth_tls_profile: RwLock::new(StealthTlsProfile::default()),
             accepted_client_hints: RwLock::new(HashMap::new()),
             extra_headers: RwLock::new(HashMap::new()),
             interceptor: RwLock::new(None),
@@ -2150,9 +2160,18 @@ impl ObscuraHttpClient {
             let ua = self.user_agent.read().await.clone();
             let client_hints = self.resolved_client_hints(&ua).await;
             let mut headers = HeaderMap::new();
-            // Browser top-level navigation header order. (reqwest appends
-            // accept-encoding/host after these, so accept-encoding lands after
-            // accept-language rather than before it.)
+            // Browser top-level navigation header order: insert `Host` first so
+            // HTTP/1.1 serialization matches desktop browser wire order instead of
+            // letting hyper append `host` after `accept-language`.
+            if let Some(host) = current_url.host_str() {
+                let authority = match current_url.port() {
+                    Some(port) => format!("{host}:{port}"),
+                    None => host.to_owned(),
+                };
+                if let Ok(host_val) = HeaderValue::from_str(&authority) {
+                    headers.insert(reqwest::header::HOST, host_val);
+                }
+            }
             if let Some((sec_ch_ua, sec_ch_ua_platform, mobile)) = client_hints {
                 headers.insert(
                     HeaderName::from_static("sec-ch-ua"),
@@ -2455,6 +2474,17 @@ impl ObscuraHttpClient {
 
     pub async fn set_client_hints_policy(&self, policy: ClientHintsPolicy) {
         *self.client_hints_policy.write().await = policy;
+    }
+
+    pub fn set_stealth_tls_profile(&mut self, profile: StealthTlsProfile) {
+        *self.stealth_tls_profile.get_mut() = profile;
+    }
+
+    pub fn stealth_tls_profile(&self) -> StealthTlsProfile {
+        self.stealth_tls_profile
+            .try_read()
+            .map(|g| *g)
+            .unwrap_or_default()
     }
 
     /// Resolves `(sec-ch-ua, sec-ch-ua-platform, sec-ch-ua-mobile)` according to
@@ -4954,11 +4984,29 @@ mod proxy_validation_tests {
             wire_lower.contains(&format!("accept-encoding: {custom_encoding}")),
             "missing custom Accept-Encoding on wire: {wire}"
         );
+        let host_pos = wire_lower.find("\r\nhost:").unwrap();
+        let ua_pos = wire_lower.find("\r\nuser-agent:").unwrap();
+        assert!(
+            host_pos < ua_pos,
+            "Host header must precede User-Agent in HTTP/1.1 wire order: {wire}"
+        );
         let enc_pos = wire_lower.find("accept-encoding:").unwrap();
         let lang_pos = wire_lower.find("accept-language:").unwrap();
         assert!(
             enc_pos < lang_pos,
             "Accept-Encoding must appear before Accept-Language on wire: {wire}"
         );
+    }
+
+    #[test]
+    fn stealth_tls_profile_defaults_to_blink_and_updates_cleanly() {
+        let mut client = ObscuraHttpClient::with_full_options(
+            Arc::new(CookieJar::new()),
+            None,
+            true,
+        );
+        assert_eq!(client.stealth_tls_profile(), StealthTlsProfile::Blink);
+        client.set_stealth_tls_profile(StealthTlsProfile::WebKit);
+        assert_eq!(client.stealth_tls_profile(), StealthTlsProfile::WebKit);
     }
 }
