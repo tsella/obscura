@@ -5806,6 +5806,41 @@ impl ObscuraJsRuntime {
         Some(hit.is_some_and(|hit| dom.is_host_including_inclusive_ancestor(target, hit)))
     }
 
+    /// Returns the live viewport-relative effective bounding box `(x, y, w, h)`
+    /// for `target` from the same `PreparedRender` + `ResolvedScrollState` used
+    /// by `native_hit_is_within` and `el.scrollIntoView()`, preserving
+    /// `effective_rect`'s visibility filters and `0x0` descendant union fallback.
+    #[cfg(feature = "render")]
+    pub fn node_viewport_rect(&self, target: NodeId) -> Option<(f32, f32, f32, f32)> {
+        let mut state = self.state.borrow_mut();
+        crate::ops::sample_live_document_animations(&mut state);
+        crate::ops::ensure_resolved_scroll_for_geometry(&mut state)?;
+        let (_, scroll) = state.resolved_scroll.as_ref()?;
+        let prepared = state.prepared_render.as_ref()?;
+        let dom = state.dom.as_ref()?;
+        let base_effective = prepared.layout().effective_rect(dom, target)?;
+        if let Some(vr) = prepared.viewport_rect_with_scroll(target, scroll) {
+            if vr.width > 0.0 && vr.height > 0.0 {
+                return Some((vr.x, vr.y, vr.width, vr.height));
+            }
+            if let Some(dr) = prepared.document_rect(target) {
+                let dx = vr.x - dr.x;
+                let dy = vr.y - dr.y;
+                return Some((
+                    base_effective.x + dx,
+                    base_effective.y + dy,
+                    base_effective.width,
+                    base_effective.height,
+                ));
+            }
+        }
+        let fixed = prepared.layout().is_viewport_fixed(dom, target);
+        let root = scroll.root_offset();
+        let x = if fixed { base_effective.x } else { base_effective.x - root.0 };
+        let y = if fixed { base_effective.y } else { base_effective.y - root.1 };
+        Some((x, y, base_effective.width, base_effective.height))
+    }
+
     #[cfg(feature = "render")]
     pub fn accessibility_visibility(&self, id: NodeId) -> Option<bool> {
         let mut state = self.state.borrow_mut();

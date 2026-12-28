@@ -700,6 +700,15 @@ impl Page {
         {
             let nid_u32 = u32::try_from(node_id).ok()?;
             let id = NodeId::new(nid_u32);
+            #[cfg(feature = "render")]
+            if let Some(js) = &self.js {
+                return js.node_viewport_rect(id).map(|(x, y, width, height)| DomBoundingBox {
+                    x: f64::from(x),
+                    y: f64::from(y),
+                    width: f64::from(width),
+                    height: f64::from(height),
+                });
+            }
             let viewport = self.layout_viewport();
             let timeline_origin = self.document_timeline_origin;
             let scroll = self
@@ -1897,5 +1906,58 @@ mod tests {
             hashes2.as_str().is_some_and(|s| s.contains("#shadow-open")),
             "expected #shadow-open hashchange from shadow DOM link, got {hashes2:?}"
         );
+    }
+
+    #[cfg(feature = "render")]
+    #[tokio::test]
+    async fn node_viewport_rect_matches_prepared_render_below_decoded_image_and_hits_target() {
+        use super::PointerEventInput;
+
+        let html: &'static str = r##"<!doctype html><html><head><style>
+                html, body { margin: 0; padding: 0; }
+                img { display: block; }
+                #below-img { display: block; width: 160px; height: 40px; }
+            </style></head><body>
+                <img id="hero" src="data:image/svg+xml,%3Csvg%20xmlns='http://www.w3.org/2000/svg'%20width='200'%20height='400'%3E%3Crect%20width='200'%20height='400'%20fill='%23cccccc'/%3E%3C/svg%3E">
+                <button id="below-img" onclick="window.__clicked = true">Book</button>
+            </body></html>"##;
+        let (url, handle) = spawn_test_html(html).await;
+        let ctx = Arc::new(BrowserContext::with_storage_and_network(
+            "prepared-rect-test".to_string(),
+            None,
+            false,
+            None,
+            None,
+            true,
+        ));
+        let mut page = Page::new("prepared-rect-page".to_string(), ctx);
+        page.navigate(&url).await.expect("navigate");
+        handle.abort();
+        let _ = page.prepare_screenshot_resources(1_000).await;
+
+        let btn_id = page
+            .with_dom(|dom| dom.get_element_by_id("below-img").map(|n| u64::from(n.raw())))
+            .flatten()
+            .expect("button id");
+        let rect = page.node_viewport_rect(btn_id).expect("prepared rect");
+        assert!(
+            rect.y >= 395.0,
+            "node_viewport_rect must use PreparedRender intrinsic image height (y >= 395), got {rect:?}"
+        );
+
+        let cx = rect.x + rect.width * 0.5;
+        let cy = rect.y + rect.height * 0.5;
+        assert_eq!(
+            page.js
+                .as_ref()
+                .expect("js")
+                .native_hit_is_within(obscura_dom::NodeId::new(btn_id as u32), cx, cy),
+            Some(true),
+            "native_hit_is_within at node_viewport_rect center must match target button"
+        );
+        let res = page.dispatch_pointer_event(PointerEventInput::click(cx, cy));
+        assert!(res.dispatched);
+        assert_eq!(res.hit_node_id, Some(btn_id));
+        assert_eq!(page.evaluate("window.__clicked === true").as_bool(), Some(true));
     }
 }
