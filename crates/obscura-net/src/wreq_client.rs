@@ -23,11 +23,13 @@ pub const STEALTH_UA_PLATFORM: &str = StealthPlatform::Windows.ua_platform();
 pub const STEALTH_UA_PLATFORM_VERSION: &str = StealthPlatform::Windows.ua_platform_version();
 #[cfg(feature = "stealth")]
 use crate::client::{
-    chrome_client_hints, cors_required, env_allows_private_network, error_chain, request_error, fetch_file_url, is_forbidden_ip,
-    redirect_taints_origin, request_fetch_site, request_origin_header, request_referrer, response_too_large,
-    same_site_context, serialized_request_origin, validate_cors_response, validate_request_mode,
-    validate_url, CallbackRegistry, InFlightGuard, ObscuraNetError, RequestInfo, RequestMode,
-    BodyReadFailure, ResourceRequest, Response, SsrfGuardResolver, StealthTlsProfile,
+    chrome_client_hints, cors_required, env_allows_private_network, error_chain,
+    estimate_header_map_bytes, fetch_file_url, is_forbidden_ip, redirect_taints_origin,
+    request_error, request_fetch_site, request_origin_header, request_referrer,
+    response_too_large, same_site_context, serialized_request_origin, validate_cors_response,
+    validate_request_mode, validate_url, BodyReadFailure, CallbackRegistry, InFlightGuard,
+    NetTrafficSnapshot, NetTrafficStats, ObscuraNetError, RequestInfo, RequestMode,
+    ResourceRequest, Response, SsrfGuardResolver, StealthTlsProfile,
 };
 #[cfg(feature = "stealth")]
 use crate::cookies::{CookieJar, SameSiteContext};
@@ -210,6 +212,7 @@ pub struct StealthHttpClient {
     pub cookie_jar: Arc<CookieJar>,
     pub extra_headers: RwLock<HashMap<String, String>>,
     pub in_flight: Arc<std::sync::atomic::AtomicU32>,
+    traffic: Arc<NetTrafficStats>,
     platform: StealthPlatform,
     tls_profile: StealthTlsProfile,
     user_agent: Option<String>,
@@ -306,6 +309,7 @@ impl StealthHttpClient {
             cookie_jar,
             extra_headers: RwLock::new(HashMap::new()),
             in_flight: Arc::new(std::sync::atomic::AtomicU32::new(0)),
+            traffic: Arc::new(NetTrafficStats::default()),
             platform,
             tls_profile,
             user_agent: None,
@@ -505,6 +509,7 @@ impl StealthHttpClient {
         let mut current_url = url.clone();
 
         if is_tracker_blocked(&current_url, self.block_trackers) {
+            self.traffic.record_blocked();
             tracing::debug!("Blocked tracker: {}", current_url);
             return Ok(Response {
                 status: 0,
@@ -614,6 +619,10 @@ impl StealthHttpClient {
                 request_callback_fired = true;
             }
 
+            let req_out_bytes = (method.as_str().len() + current_url.as_str().len() + 14) as u64
+                + estimate_header_map_bytes(&request_info.headers)
+                + body.as_ref().map_or(0, |b| b.len() as u64);
+            self.traffic.record_bytes_out(req_out_bytes);
             let in_flight = InFlightGuard::new(&self.in_flight);
             let resp = if method == wreq::Method::GET {
                 send_get_with_connection_reset_retry(req, &current_url).await
@@ -698,6 +707,9 @@ impl StealthHttpClient {
                 return Err(failure.error);
             }
             captured.complete();
+            let resp_in_bytes = captured.get().body.len() as u64
+                + estimate_header_map_bytes(&captured.get().headers);
+            self.traffic.record_response_completed(resp_in_bytes);
             drop(in_flight);
             if let Some(callbacks) = callbacks {
                 callbacks.fire_response(&request_info, captured.get()).await;
@@ -763,6 +775,7 @@ impl StealthHttpClient {
         max_body_bytes: usize,
     ) -> Result<StealthResponseHeaders, ObscuraNetError> {
         if is_tracker_blocked(url, self.block_trackers) {
+            self.traffic.record_blocked();
             tracing::debug!("Blocked tracker: {}", url);
             return Ok(StealthResponseHeaders {
                 status: 0,
@@ -816,6 +829,10 @@ impl StealthHttpClient {
             req = req.body(body.to_vec());
         }
 
+        let req_out_bytes = (method.len() + url.as_str().len() + 14) as u64
+            + estimate_header_map_bytes(headers)
+            + body.len() as u64;
+        self.traffic.record_bytes_out(req_out_bytes);
         let in_flight = InFlightGuard::new(&self.in_flight);
         let resp = req.send().await.map_err(|e| {
             request_error(url, &e)
@@ -835,12 +852,16 @@ impl StealthHttpClient {
             .map(|(k, v)| (k.as_str().to_lowercase(), v.to_str().unwrap_or("").to_string()))
             .collect();
         let body_url = url.clone();
+        let resp_headers_bytes = estimate_header_map_bytes(&response_headers);
+        let traffic = Arc::clone(&self.traffic);
         Ok(StealthResponseHeaders {
             status: status.as_u16(),
             headers: response_headers,
             body: Box::pin(async move {
                 let _in_flight = in_flight;
-                read_wreq_body_limited(resp, &body_url, max_body_bytes).await
+                let bytes = read_wreq_body_limited(resp, &body_url, max_body_bytes).await?;
+                traffic.record_response_completed(resp_headers_bytes + bytes.len() as u64);
+                Ok(bytes)
             }),
         })
     }
@@ -851,6 +872,10 @@ impl StealthHttpClient {
 
     pub fn active_requests(&self) -> u32 {
         self.in_flight.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    pub fn traffic_snapshot(&self) -> NetTrafficSnapshot {
+        self.traffic.snapshot(self.active_requests())
     }
 
     pub fn is_network_idle(&self) -> bool {
@@ -1224,6 +1249,7 @@ mod tests {
             cookie_jar: Arc::new(CookieJar::new()),
             extra_headers: tokio::sync::RwLock::new(std::collections::HashMap::new()),
             in_flight: Arc::new(std::sync::atomic::AtomicU32::new(0)),
+            traffic: Arc::new(crate::NetTrafficStats::default()),
             platform: StealthPlatform::Windows,
             user_agent: None,
             user_agent_hints: None,

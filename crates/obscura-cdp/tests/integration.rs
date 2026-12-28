@@ -62,6 +62,7 @@ integration_tests!(
     max_connections_cap,
     module_network_events,
     nodefilter_constants,
+    overlay_and_performance,
     page_close_destroys_target,
     page_frame_contract,
     runtime_by_value_undefined,

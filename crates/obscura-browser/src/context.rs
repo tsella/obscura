@@ -46,6 +46,9 @@ pub struct BrowserContext {
     /// Allows routing traffic through a configured loopback proxy (`127.0.0.1` /
     /// `::1` / `localhost`) without weakening target SSRF validation.
     pub allow_loopback_proxy: bool,
+    /// Default compositor performance overlay settings inherited by pages created
+    /// in this context (`(enabled, position)`). Disabled by default.
+    pub perf_overlay: (bool, crate::perf_overlay::PerfOverlayPosition),
 }
 
 /// One origin's persisted `localStorage`. The origin is inside the file, so the
@@ -254,6 +257,7 @@ impl BrowserContext {
             storage_dir,
             allow_private_network,
             allow_loopback_proxy,
+            perf_overlay: (false, crate::perf_overlay::PerfOverlayPosition::TopRight),
         }
     }
 
@@ -363,6 +367,7 @@ impl BrowserContext {
             storage_dir: persistent.then(|| self.storage_dir.clone()).flatten(),
             allow_private_network: self.allow_private_network,
             allow_loopback_proxy: self.allow_loopback_proxy,
+            perf_overlay: self.perf_overlay,
         }
     }
 

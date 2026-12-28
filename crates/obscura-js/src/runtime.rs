@@ -573,6 +573,17 @@ impl WaitingJsRuntime {
     }
 }
 
+/// Real-time layout, paint, and V8 heap counters exposed by [`ObscuraJsRuntime`].
+#[derive(Debug, Clone, Copy, Default)]
+pub struct JsPerfCounters {
+    pub layout_count: u64,
+    pub paint_count: u64,
+    pub last_layout_ms: f64,
+    pub last_paint_ms: f64,
+    pub v8_heap_used_bytes: u64,
+    pub v8_heap_total_bytes: u64,
+}
+
 pub struct ObscuraJsRuntime {
     state: Rc<RefCell<ObscuraState>>,
     // A contact stays in its starting document until release or cancellation.
@@ -595,6 +606,8 @@ pub struct ObscuraJsRuntime {
     /// terminates the current script and temporarily raises the limit just
     /// enough for V8 to unwind instead of aborting the worker process.
     heap_limit_state: std::sync::Arc<HeapLimitState>,
+    last_v8_heap_used: std::sync::atomic::AtomicU64,
+    last_v8_heap_total: std::sync::atomic::AtomicU64,
     /// Browser module-map evaluation is idempotent. deno_core 0.350 asserts if
     /// the same ModuleId is evaluated twice, so retain the first outcome for
     /// duplicate script tags and roots already seen by Obscura.
@@ -935,7 +948,40 @@ impl ObscuraJsRuntime {
 
     /// Read native isolate statistics without evaluating scripts or forcing GC.
     pub fn heap_statistics(&mut self) -> v8::HeapStatistics {
-        self.runtime().v8_isolate().get_heap_statistics()
+        let stats = self.runtime().v8_isolate().get_heap_statistics();
+        self.last_v8_heap_used.store(
+            stats.used_heap_size() as u64,
+            std::sync::atomic::Ordering::Relaxed,
+        );
+        self.last_v8_heap_total.store(
+            stats.total_heap_size() as u64,
+            std::sync::atomic::Ordering::Relaxed,
+        );
+        stats
+    }
+
+    /// Return `(used_heap_bytes, total_heap_bytes)` directly from V8 and update
+    /// the cached atomic snapshot readable from `&self` capture paths.
+    pub fn v8_heap_stats(&mut self) -> (u64, u64) {
+        let stats = self.heap_statistics();
+        (stats.used_heap_size() as u64, stats.total_heap_size() as u64)
+    }
+
+    /// Snapshot live layout, paint, and last-sampled V8 heap counters.
+    pub fn perf_counters(&self) -> JsPerfCounters {
+        let state = self.state.borrow();
+        JsPerfCounters {
+            layout_count: state.layout_count,
+            paint_count: state.paint_count,
+            last_layout_ms: state.last_layout_us as f64 / 1_000.0,
+            last_paint_ms: state.last_paint_us as f64 / 1_000.0,
+            v8_heap_used_bytes: self
+                .last_v8_heap_used
+                .load(std::sync::atomic::Ordering::Relaxed),
+            v8_heap_total_bytes: self
+                .last_v8_heap_total
+                .load(std::sync::atomic::Ordering::Relaxed),
+        }
     }
 
     /// Run a full collection only when an automation client explicitly asks.
@@ -1097,6 +1143,8 @@ impl ObscuraJsRuntime {
             isolate_handle,
             watchdog_scope: None,
             heap_limit_state,
+            last_v8_heap_used: std::sync::atomic::AtomicU64::new(0),
+            last_v8_heap_total: std::sync::atomic::AtomicU64::new(0),
             module_evaluations: HashMap::new(),
             loaded_module_specifiers,
             evaluated_module_specifiers: HashMap::new(),
@@ -2640,6 +2688,7 @@ impl ObscuraJsRuntime {
         surface_color: [u8; 4],
     ) -> Option<obscura_render::Pixmap> {
         let iframe_surfaces = self.collect_iframe_surfaces(&self.state, viewport, None, 0);
+        let paint_started = std::time::Instant::now();
         let mut state = self.state.borrow_mut();
         let ObscuraState {
             dom,
@@ -2647,11 +2696,13 @@ impl ObscuraJsRuntime {
             render_media,
             dynamic_fonts,
             canvas_surfaces,
+            paint_count,
+            last_paint_us,
             ..
         } = &mut *state;
         // An ad-hoc capture must select the same preference rules as CSSOM.
         // Keep its viewport-specific cascade separate from the live cache.
-        if *render_media != obscura_render::CssMediaType::Screen {
+        let pixmap = if *render_media != obscura_render::CssMediaType::Screen {
             let tree = dom.as_ref()?;
             let mut cache = obscura_render::StylesheetCache::default();
             let mut timeline = obscura_render::AnimationTimelineState::default();
@@ -2663,7 +2714,7 @@ impl ObscuraJsRuntime {
             )?;
             let resolved = prepared.resolve_scroll_state(tree, scroll, &Default::default());
             let canvas_surfaces = RuntimeCanvasSurfaceSource(canvas_surfaces);
-            return obscura_render::paint_prepared_with_scroll_and_surface_color_and_canvas_and_iframe_surfaces(
+            obscura_render::paint_prepared_with_scroll_and_surface_color_and_canvas_and_iframe_surfaces(
                 tree,
                 &mut prepared,
                 render_resources,
@@ -2671,18 +2722,24 @@ impl ObscuraJsRuntime {
                 surface_color,
                 &canvas_surfaces,
                 &iframe_surfaces,
-            );
+            )
+        } else {
+            obscura_render::paint_dom_scrolled_at_animation_time_with_surface_color_and_resources_and_iframes(
+                dom.as_ref()?,
+                viewport,
+                base_url,
+                scroll,
+                animation_sample_time,
+                surface_color,
+                render_resources,
+                &iframe_surfaces,
+            )
+        };
+        if pixmap.is_some() {
+            *paint_count = paint_count.saturating_add(1);
+            *last_paint_us = paint_started.elapsed().as_micros().min(u128::from(u64::MAX)) as u64;
         }
-        obscura_render::paint_dom_scrolled_at_animation_time_with_surface_color_and_resources_and_iframes(
-            dom.as_ref()?,
-            viewport,
-            base_url,
-            scroll,
-            animation_sample_time,
-            surface_color,
-            render_resources,
-            &iframe_surfaces,
-        )
+        pixmap
     }
 
     /// Encode an ad-hoc viewport capture as PNG bytes while reusing the
@@ -2746,7 +2803,11 @@ impl ObscuraJsRuntime {
         let iframe_surfaces = self.collect_iframe_surfaces(&self.state, viewport, None, 0);
         let mut state = self.state.borrow_mut();
         with_sync_render_loading_disabled(&mut state, |state| {
+            let paint_started = std::time::Instant::now();
             if let Some(pixels) = state.paint_cold_table(surface_color) {
+                state.paint_count = state.paint_count.saturating_add(1);
+                state.last_paint_us =
+                    paint_started.elapsed().as_micros().min(u128::from(u64::MAX)) as u64;
                 return Some(pixels);
             }
             ensure_resolved_scroll(state)?;
@@ -2756,11 +2817,13 @@ impl ObscuraJsRuntime {
                 render_resources,
                 resolved_scroll,
                 canvas_surfaces,
+                paint_count,
+                last_paint_us,
                 ..
             } = state;
             let (_, scroll) = resolved_scroll.as_ref()?;
             let canvas_surfaces = RuntimeCanvasSurfaceSource(canvas_surfaces);
-            obscura_render::paint_prepared_with_scroll_and_surface_color_and_canvas_and_iframe_surfaces(
+            let pixmap = obscura_render::paint_prepared_with_scroll_and_surface_color_and_canvas_and_iframe_surfaces(
                 dom.as_ref()?,
                 prepared_render.as_mut()?,
                 render_resources,
@@ -2768,7 +2831,13 @@ impl ObscuraJsRuntime {
                 surface_color,
                 &canvas_surfaces,
                 &iframe_surfaces,
-            )
+            );
+            if pixmap.is_some() {
+                *paint_count = paint_count.saturating_add(1);
+                *last_paint_us =
+                    paint_started.elapsed().as_micros().min(u128::from(u64::MAX)) as u64;
+            }
+            pixmap
         })
     }
 
@@ -2851,24 +2920,31 @@ impl ObscuraJsRuntime {
                 relative.y -= offset.1;
             }
             if relative.matches_unscaled_viewport(state.viewport) {
+                let paint_started = std::time::Instant::now();
                 if let Some(pixels) = state.paint_cold_table(surface_color) {
+                    state.paint_count = state.paint_count.saturating_add(1);
+                    state.last_paint_us =
+                        paint_started.elapsed().as_micros().min(u128::from(u64::MAX)) as u64;
                     return Ok(pixels);
                 }
             }
             ensure_resolved_scroll(state).ok_or(obscura_render::CaptureError::PaintFailed)?;
+            let paint_started = std::time::Instant::now();
             let ObscuraState {
                 dom,
                 prepared_render,
                 render_resources,
                 resolved_scroll,
                 canvas_surfaces,
+                paint_count,
+                last_paint_us,
                 ..
             } = state;
             let (_, scroll) = resolved_scroll
                 .as_ref()
                 .ok_or(obscura_render::CaptureError::PaintFailed)?;
             let canvas_surfaces = RuntimeCanvasSurfaceSource(canvas_surfaces);
-            obscura_render::paint_prepared_region_with_scroll_and_surface_color_and_canvas_and_iframe_surfaces(
+            let pixmap = obscura_render::paint_prepared_region_with_scroll_and_surface_color_and_canvas_and_iframe_surfaces(
                 dom.as_ref()
                     .ok_or(obscura_render::CaptureError::PaintFailed)?,
                 prepared_render
@@ -2880,7 +2956,11 @@ impl ObscuraJsRuntime {
                 surface_color,
                 &canvas_surfaces,
                 &iframe_surfaces,
-            )
+            )?;
+            *paint_count = paint_count.saturating_add(1);
+            *last_paint_us =
+                paint_started.elapsed().as_micros().min(u128::from(u64::MAX)) as u64;
+            Ok(pixmap)
         })
     }
 
