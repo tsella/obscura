@@ -40,7 +40,11 @@ pub(crate) fn premultiply_rgba8_trunc(rgba: &mut [u8]) {
         // SAFETY: NEON is mandatory on all AArch64 targets.
         unsafe { premultiply_rgba8_trunc_neon(rgba) };
     }
-    #[cfg(not(target_arch = "aarch64"))]
+    #[cfg(target_arch = "x86_64")]
+    {
+        crate::simd_x86::premultiply_rgba8_trunc(rgba);
+    }
+    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
     {
         premultiply_rgba8_trunc_scalar(rgba);
     }
@@ -56,13 +60,17 @@ pub(crate) fn premultiply_rgba8_round(rgba: &mut [u8]) {
         // SAFETY: NEON is mandatory on all AArch64 targets.
         unsafe { premultiply_rgba8_round_neon(rgba) };
     }
-    #[cfg(not(target_arch = "aarch64"))]
+    #[cfg(target_arch = "x86_64")]
+    {
+        crate::simd_x86::premultiply_rgba8_round(rgba);
+    }
+    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
     {
         premultiply_rgba8_round_scalar(rgba);
     }
 }
 
-fn premultiply_rgba8_trunc_scalar(rgba: &mut [u8]) {
+pub(crate) fn premultiply_rgba8_trunc_scalar(rgba: &mut [u8]) {
     for pixel in rgba.chunks_exact_mut(4) {
         let a = u16::from(pixel[3]);
         pixel[0] = div255_trunc_u16(u16::from(pixel[0]) * a);
@@ -71,7 +79,7 @@ fn premultiply_rgba8_trunc_scalar(rgba: &mut [u8]) {
     }
 }
 
-fn premultiply_rgba8_round_scalar(rgba: &mut [u8]) {
+pub(crate) fn premultiply_rgba8_round_scalar(rgba: &mut [u8]) {
     for pixel in rgba.chunks_exact_mut(4) {
         let a = u16::from(pixel[3]);
         pixel[0] = div255_round_u16(u16::from(pixel[0]) * a);
@@ -184,7 +192,7 @@ pub(crate) fn box_blur_alpha_3pass(alpha: &mut [u8], width: usize, height: usize
 }
 
 #[inline]
-fn fixed_point_m31(win: usize) -> Option<u32> {
+pub(crate) fn fixed_point_m31(win: usize) -> Option<u32> {
     let radius = win / 2;
     if radius <= MAX_FIXED_POINT_BLUR_RADIUS && win >= 3 {
         Some((1u64 << 31).div_ceil(win as u64) as u32)
@@ -258,6 +266,13 @@ fn box_blur_v_pass(src: &[u8], dst: &mut [u8], width: usize, height: usize, radi
             return;
         }
     }
+    #[cfg(target_arch = "x86_64")]
+    {
+        if let Some(m31) = fixed_point_m31(radius * 2 + 1) {
+            crate::simd_x86::box_blur_v_pass(src, dst, width, height, radius, m31);
+            return;
+        }
+    }
     box_blur_v_pass_scalar(src, dst, width, height, radius);
 }
 
@@ -265,7 +280,7 @@ fn box_blur_v_pass_scalar(src: &[u8], dst: &mut [u8], width: usize, height: usiz
     box_blur_v_columns_scalar(src, dst, width, height, radius, 0, width);
 }
 
-fn box_blur_v_columns_scalar(
+pub(crate) fn box_blur_v_columns_scalar(
     src: &[u8],
     dst: &mut [u8],
     width: usize,
@@ -453,7 +468,21 @@ pub(crate) fn tint_shadow_alpha_to_premul_rgba(
             );
         }
     }
-    #[cfg(not(target_arch = "aarch64"))]
+    #[cfg(target_arch = "x86_64")]
+    {
+        crate::simd_x86::tint_shadow_alpha_to_premul_rgba(
+            blurred_mask,
+            mask_w,
+            pad_x,
+            pad_y,
+            cutout_mask,
+            out_w,
+            out_h,
+            color,
+            out_rgba,
+        );
+    }
+    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
     {
         tint_shadow_alpha_to_premul_rgba_scalar(
             blurred_mask,
@@ -470,7 +499,7 @@ pub(crate) fn tint_shadow_alpha_to_premul_rgba(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn tint_shadow_row_scalar(
+pub(crate) fn tint_shadow_row_scalar(
     blur_row: &[u8],
     cutout_row: &[u8],
     out_row: &mut [u8],
@@ -496,9 +525,9 @@ fn tint_shadow_row_scalar(
     }
 }
 
-#[cfg(any(not(target_arch = "aarch64"), test))]
+#[cfg(any(not(any(target_arch = "aarch64", target_arch = "x86_64")), test))]
 #[allow(clippy::too_many_arguments)]
-fn tint_shadow_alpha_to_premul_rgba_scalar(
+pub(crate) fn tint_shadow_alpha_to_premul_rgba_scalar(
     blurred_mask: &[u8],
     mask_w: usize,
     pad_x: usize,
