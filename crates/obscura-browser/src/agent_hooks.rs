@@ -815,9 +815,11 @@ impl Page {
         let script = format!(
             r#"(function() {{
                 var x = {x}, y = {y};
-                var target = (typeof document.elementFromPoint === 'function')
-                    ? document.elementFromPoint(x, y)
-                    : null;
+                var target = (typeof globalThis.__obscura_inputElementFromPoint === 'function')
+                    ? globalThis.__obscura_inputElementFromPoint(x, y)
+                    : (typeof document.elementFromPoint === 'function'
+                        ? document.elementFromPoint(x, y)
+                        : null);
                 if (!target) {{
                     return JSON.stringify({{ hit_node_id: null, dispatched: false }});
                 }}
