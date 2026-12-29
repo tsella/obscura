@@ -14206,6 +14206,10 @@ fn ensure_layout_only(gs: &mut ObscuraState) -> Option<&obscura_render::DomLayou
         None => true,
     };
     if stale {
+        // Release the previous DomLayout before allocating the next one so two
+        // full style/rect maps never overlap in memory and the allocator can
+        // reuse freed buffers directly.
+        gs.cached_layout = None;
         let dom = gs.dom.as_ref()?;
         let layout = obscura_render::layout_dom(dom, gs.layout_viewport);
         gs.cached_layout = Some((key.0, key.1, layout));

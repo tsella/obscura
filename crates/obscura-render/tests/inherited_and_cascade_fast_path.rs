@@ -51,7 +51,7 @@ fn rc_inherited_fields_and_shadowless_traversal_preserve_styles_and_order() {
         layout.styles[&reset_leaf_id].font_variation_settings,
         Some(Vec::new())
     );
-    assert_eq!(layout.styles[&child_id].container_names, vec!["card"]);
+    assert_eq!(layout.styles[&child_id].container_names(), vec!["card"]);
 
     // Verify shadowless child traversal preserves exact document sibling order.
     let ra = layout.rects[&tree.get_element_by_id("a").unwrap()];
