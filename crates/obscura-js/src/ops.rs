@@ -4820,27 +4820,39 @@ fn op_page_init_info<'s, 'i>(
         let fingerprint_seed = fingerprint_seed();
         let time_origin = gs.navigation_timing.time_origin;
 
-        let (document_nid, has_window_named, has_img_handlers, has_iframes) =
+        let (document_nid, window_named, has_img_handlers, has_iframes) =
             if let Some(dom) = gs.dom.as_ref() {
                 let doc = dom.document();
-                let mut named = false;
+                let may_have_iframe =
+                    dom.may_contain_element_named(&html5ever::local_name!("iframe"));
+                let may_have_img =
+                    dom.may_contain_element_named(&html5ever::local_name!("img"));
+                let mut named_seen = std::collections::HashSet::<String>::new();
+                let mut named_list = Vec::<String>::new();
                 let mut img_handlers = false;
                 let mut iframes = false;
-                for nid in dom.descendants(doc) {
-                    dom.with_node(nid, |node| {
-                        if !named {
-                            let names = window_named_attributes(node);
-                            if names[0].is_some() || names[1].is_some() {
-                                named = true;
-                            }
+                // Single-borrow light-tree scan: avoids allocating a full
+                // `descendants()` snapshot and returns window named-access keys
+                // directly so `__obscura_init` skips redundant DOM op scans.
+                dom.all_in_subtree(doc, |node| {
+                    let names = window_named_attributes(node);
+                    for name in names.into_iter().flatten() {
+                        if !named_seen.contains(name) {
+                            let owned = name.to_owned();
+                            named_seen.insert(owned.clone());
+                            named_list.push(owned);
                         }
+                    }
+                    if (may_have_iframe && !iframes) || (may_have_img && !img_handlers) {
                         if let Some(tag) = node.as_element() {
-                            if !iframes
+                            if may_have_iframe
+                                && !iframes
                                 && tag.local.as_ref() == "iframe"
                                 && tag.ns.as_ref() == "http://www.w3.org/1999/xhtml"
                             {
                                 iframes = true;
-                            } else if !img_handlers
+                            } else if may_have_img
+                                && !img_handlers
                                 && tag.local.as_ref() == "img"
                                 && (node.get_attribute("onload").is_some()
                                     || node.get_attribute("onerror").is_some())
@@ -4848,14 +4860,12 @@ fn op_page_init_info<'s, 'i>(
                                 img_handlers = true;
                             }
                         }
-                    });
-                    if named && img_handlers && iframes {
-                        break;
                     }
-                }
-                (doc.index() as i32, named, img_handlers, iframes)
+                    true
+                });
+                (doc.index() as i32, named_list, img_handlers, iframes)
             } else {
-                (-1, false, false, false)
+                (-1, Vec::new(), false, false)
             };
 
         let arr = v8::Array::new(scope, 11);
@@ -4867,7 +4877,17 @@ fn op_page_init_info<'s, 'i>(
         let v5 = v8::Integer::new(scope, document_nid);
         let v6 = v8::Number::new(scope, time_origin);
         let v7 = v8::Boolean::new(scope, has_preload_scripts);
-        let v8_val = v8::Boolean::new(scope, has_window_named);
+        let v8_val: v8::Local<'s, v8::Value> = if window_named.is_empty() {
+            v8::null(scope).into()
+        } else {
+            let names_arr = v8::Array::new(scope, window_named.len() as i32);
+            for (idx, name) in window_named.iter().enumerate() {
+                if let Some(s) = v8::String::new(scope, name) {
+                    names_arr.set_index(scope, idx as u32, s.into());
+                }
+            }
+            names_arr.into()
+        };
         let v9 = v8::Boolean::new(scope, has_img_handlers);
         let v10 = v8::Boolean::new(scope, has_iframes);
         arr.set_index(scope, 0, v0.into());
@@ -4878,7 +4898,7 @@ fn op_page_init_info<'s, 'i>(
         arr.set_index(scope, 5, v5.into());
         arr.set_index(scope, 6, v6.into());
         arr.set_index(scope, 7, v7.into());
-        arr.set_index(scope, 8, v8_val.into());
+        arr.set_index(scope, 8, v8_val);
         arr.set_index(scope, 9, v9.into());
         arr.set_index(scope, 10, v10.into());
         arr

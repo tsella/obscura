@@ -1498,13 +1498,28 @@ impl Page {
 
         // Drain any immediately-pending microtasks / fast local fetches first so
         // the quiet timer begins immediately once initial hydration finishes.
+        // Cap the initial drain by `quiet_window_ms` (<= 25 ms) so short quiet
+        // windows do not stall behind unrelated long timers before starting the
+        // quiet clock.
+        let before_activity = self.quiescence_activity_token();
+        let had_in_flight = self.in_flight_requests() > 0;
         if let Some(js) = &mut self.js {
-            let drain_ms = deadline_ms.clamp(1, 50);
+            let drain_ms = deadline_ms
+                .min(quiet_window_ms.max(1))
+                .clamp(1, 25);
             js.pump_event_loop_bounded(drain_ms).await;
         }
 
         let mut last_activity = self.quiescence_activity_token();
-        let mut quiet_since: Option<Instant> = (self.in_flight_requests() == 0).then(Instant::now);
+        let mut quiet_since: Option<Instant> = if self.in_flight_requests() == 0 {
+            if !had_in_flight && last_activity == before_activity {
+                Some(start)
+            } else {
+                Some(Instant::now())
+            }
+        } else {
+            None
+        };
 
         loop {
             let elapsed = start.elapsed();
@@ -2484,6 +2499,47 @@ mod tests {
         assert!(
             elapsed < Duration::from_secs(2),
             "hanging child-iframe script must be bounded by navigation deadline, elapsed={elapsed:?}"
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn wait_for_quiescence_short_window_is_not_stalled_by_distant_timer() {
+        use std::time::{Duration, Instant};
+
+        let ctx = BrowserContext::with_proxy_options(
+            String::from("quiescence-distant-timer"),
+            None,
+            false,
+            true,
+            false,
+        );
+        let mut page = Page::new(String::from("quiescence-timer-page"), Arc::new(ctx));
+        let url = concat!(
+            "data:text/html,",
+            "<!doctype html><html><body><div id='state'>init</div>",
+            "<script>",
+            "window.__dcl = false; window.__loaded = false;",
+            "document.addEventListener('DOMContentLoaded', () => { window.__dcl = true; });",
+            "window.addEventListener('load', () => { window.__loaded = true; });",
+            "setTimeout(() => { document.getElementById('state').textContent = 'late'; }, 500);",
+            "</script></body></html>"
+        );
+        page.navigate(url).await.expect("navigate");
+
+        let started = Instant::now();
+        let settled = page.wait_for_quiescence(15, 1_000).await;
+        let elapsed = started.elapsed();
+        assert!(settled, "short quiet window must settle before distant 500ms timer");
+        assert!(
+            elapsed < Duration::from_millis(120),
+            "initial drain must not stall behind distant timer; elapsed={elapsed:?}"
+        );
+        assert_eq!(page.evaluate("document.readyState").as_str(), Some("complete"));
+        assert_eq!(page.evaluate("window.__dcl").as_bool(), Some(true));
+        assert_eq!(page.evaluate("window.__loaded").as_bool(), Some(true));
+        assert_eq!(
+            page.evaluate("typeof globalThis.__obscura_registerLinkedStylesheet").as_str(),
+            Some("undefined")
         );
     }
 }
