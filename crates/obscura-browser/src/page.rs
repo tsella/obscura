@@ -1967,9 +1967,117 @@ impl Page {
         };
         // Initial blank documents finish synchronously during insertion.
         if frame_url != "about:blank" {
+            // Fetch and install external <link rel="stylesheet"> and @import
+            // stylesheets for the child frame before running its scripts,
+            // mirroring top-level navigation stylesheet loading.
+            if let Ok(parsed_frame_url) = Url::parse(&frame_url) {
+                let (all_links, inline_imports, base_href) = self.frames[index]
+                    .with_dom(|dom| {
+                        let base = dom
+                            .query_selector("base[href]")
+                            .ok()
+                            .flatten()
+                            .and_then(|n| {
+                                dom.with_node(n, |node| {
+                                    node.get_attribute("href").map(str::to_owned)
+                                })
+                                .flatten()
+                            });
+                        (
+                            linked_stylesheet_requests(dom),
+                            inline_stylesheet_import_requests(dom),
+                            base,
+                        )
+                    })
+                    .unwrap_or_default();
+                let frame_base = base_href
+                    .and_then(|href| parsed_frame_url.join(&href).ok())
+                    .unwrap_or_else(|| parsed_frame_url.clone());
+                let sheet_plan = self.plan_stylesheets_for_dom(
+                    parsed_frame_url,
+                    frame_base,
+                    all_links,
+                    inline_imports,
+                );
+                if sheet_plan.is_some() {
+                    let (author_stylesheets, stylesheet_events) =
+                        self.fetch_stylesheets_from_plan(sheet_plan).await;
+                    for event in stylesheet_events {
+                        self.record_network_event_with_body(
+                            &event.url,
+                            "GET",
+                            "Stylesheet",
+                            event.status,
+                            &event.headers,
+                            &event.body,
+                            false,
+                        );
+                    }
+                    if let Some(live_idx) =
+                        self.frames.iter().position(|f| f.frame_id() == frame_id)
+                    {
+                        if !author_stylesheets.is_empty() {
+                            self.frames[live_idx].with_dom(|dom| {
+                                let styles = dom.query_selector_all("style").unwrap_or_default();
+                                for (target, css, origin_clean, _) in &author_stylesheets {
+                                    let owner = match target {
+                                        AuthorStylesheetTarget::Linked(nid) => {
+                                            let id = obscura_dom::NodeId::new(*nid as u32);
+                                            dom.get_node(id).map(|_| id)
+                                        }
+                                        AuthorStylesheetTarget::InlineImport(style_idx) => {
+                                            styles.get(*style_idx).copied()
+                                        }
+                                    };
+                                    if let Some(owner) = owner {
+                                        dom.append_external_stylesheet(
+                                            owner,
+                                            css.clone(),
+                                            *origin_clean,
+                                        );
+                                    }
+                                }
+                            });
+                            if let Some(js) = self.js.as_mut() {
+                                for (target, _, _, response_url) in &author_stylesheets {
+                                    if let AuthorStylesheetTarget::Linked(link_index) = target {
+                                        let _ = self.frames[live_idx].execute_script(
+                                            js,
+                                            &register_linked_stylesheet_script(
+                                                *link_index,
+                                                response_url,
+                                            ),
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                        if let Some(js) = self.js.as_mut() {
+                            let _ = self.frames[live_idx].execute_script(
+                                js,
+                                "delete globalThis.__obscura_registerLinkedStylesheet",
+                            );
+                        }
+                    }
+                } else if let Some(js) = self.js.as_mut() {
+                    let _ = self.frames[index].execute_script(
+                        js,
+                        "delete globalThis.__obscura_registerLinkedStylesheet",
+                    );
+                }
+            }
+            let Some(index) = self
+                .frames
+                .iter()
+                .position(|frame| frame.frame_id() == frame_id)
+            else {
+                self.pending_frame_work.pop_front();
+                return true;
+            };
             if let Some(js) = self.js.as_mut() {
                 for problem in self.frames[index]
-                    .run_document_scripts(js, |url| sources.get(url).cloned())
+                    .run_document_scripts_async(js, |url| sources.get(url).cloned())
+                    .await
                 {
                     tracing::debug!("frame {}: {}", frame_url, problem);
                 }
@@ -2854,13 +2962,23 @@ impl Page {
             inline_imports.len()
         );
 
-        if all_links.is_empty() && inline_imports.is_empty() {
-            return None;
-        }
         let document_url = self.url.clone()?;
         let document_base = self
             .resolve_base_url()
             .unwrap_or_else(|| document_url.clone());
+        self.plan_stylesheets_for_dom(document_url, document_base, all_links, inline_imports)
+    }
+
+    fn plan_stylesheets_for_dom(
+        &self,
+        document_url: Url,
+        document_base: Url,
+        all_links: Vec<(usize, String)>,
+        inline_imports: Vec<(usize, StylesheetImport)>,
+    ) -> Option<InitialStylesheetPlan> {
+        if all_links.is_empty() && inline_imports.is_empty() {
+            return None;
+        }
         let mut roots = Vec::new();
         let mut scheduled = std::collections::HashSet::new();
         let mut pending = Vec::new();
@@ -2872,7 +2990,7 @@ impl Page {
             if !subresource_allowed(Some(&document_url), resolved.as_str()) {
                 tracing::warn!(
                     "blocking cross-scheme <link rel=stylesheet href>: page={} href={}",
-                    self.url_string(),
+                    document_url,
                     resolved,
                 );
                 continue;
@@ -15392,6 +15510,217 @@ mod tests {
             ),
             0
         );
+    }
+
+    #[cfg(feature = "render")]
+    #[tokio::test]
+    async fn iframe_executes_es_modules_and_composites_child_canvas_into_parent_screenshot() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind loopback");
+        let addr = listener.local_addr().expect("local addr");
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let n = stream.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let path = req
+                        .lines()
+                        .next()
+                        .and_then(|line| line.split_whitespace().nth(1))
+                        .unwrap_or("/");
+                    let (ct, body) = match path {
+                        "/" => (
+                            "text/html; charset=utf-8",
+                            format!(
+                                "<!doctype html><html><head><style>\
+                                 html,body{{margin:0;padding:0;background:#ffffff;}}\
+                                 iframe{{position:absolute;left:20px;top:20px;width:200px;height:160px;border:0;}}\
+                                 </style><script>window.__parentSecret='top-only';window.__iframeLoaded=false;</script>\
+                                 </head><body>\
+                                 <iframe src=\"http://{addr}/child\" onload=\"window.__iframeLoaded=true\"></iframe>\
+                                 </body></html>"
+                            ),
+                        ),
+                        "/child" => (
+                            "text/html; charset=utf-8",
+                            format!(
+                                "<!doctype html><html><head>\
+                                 <style>html,body{{margin:0;padding:0;}}canvas{{display:block;width:200px;height:160px;}}</style>\
+                                 <script type=\"importmap\">{{\"imports\":{{\"palette\":\"http://{addr}/palette.js\"}}}}</script>\
+                                 <script type=\"module\" src=\"/child-app.js\"></script>\
+                                 </head><body><canvas id=\"c\" width=\"200\" height=\"160\"></canvas></body></html>"
+                            ),
+                        ),
+                        "/palette.js" => (
+                            "application/javascript",
+                            "export const fill = 'rgb(0, 220, 240)';".to_string(),
+                        ),
+                        "/chunk.js" => (
+                            "application/javascript",
+                            "export const ready = true;".to_string(),
+                        ),
+                        "/child-app.js" => (
+                            "application/javascript",
+                            "import { fill } from 'palette';\n\
+                             const chunk = await import('./chunk.js');\n\
+                             if (typeof window.__parentSecret !== 'undefined') throw new Error('isolation breach');\n\
+                             if (!import.meta.url.endsWith('/child-app.js')) throw new Error('bad import.meta.url');\n\
+                             if (chunk.ready) {\n\
+                               const c = document.getElementById('c');\n\
+                               const ctx = c.getContext('2d');\n\
+                               ctx.fillStyle = fill;\n\
+                               ctx.fillRect(0, 0, 200, 160);\n\
+                             }\n"
+                            .to_string(),
+                        ),
+                        _ => ("text/plain", "not found".to_string()),
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: {ct}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let context = std::sync::Arc::new(crate::BrowserContext::with_storage_and_network(
+            "iframe-esm-canvas-test".to_string(),
+            None,
+            false,
+            None,
+            None,
+            true,
+        ));
+        let mut page = super::Page::new("iframe-esm-canvas-test".to_string(), context);
+        page.set_viewport((400.0, 300.0));
+        page.navigate(&format!("http://{addr}/"))
+            .await
+            .expect("navigate parent");
+        page.settle(300).await;
+
+        let loaded = page
+            .js
+            .as_mut()
+            .expect("js runtime")
+            .evaluate("window.__iframeLoaded")
+            .expect("eval __iframeLoaded");
+        assert_eq!(loaded, serde_json::json!(true), "expected owner <iframe onload> to fire");
+
+        let raster = page
+            .screenshot_raster_with_animation_sample(
+                (400.0, 300.0),
+                obscura_js::AnimationSample::default(),
+            )
+            .expect("parent raster");
+        assert_eq!(raster.dimensions(), (400, 300));
+
+        // Child iframe canvas painted cyan rgb(0, 220, 240) at parent (20..220, 20..180).
+        let px = raster.get_pixel(120, 100).0;
+        assert!(
+            px[0] < 30 && px[1] > 190 && px[2] > 210,
+            "expected composited child-iframe ES-module canvas cyan pixel at (120,100), got {px:?}"
+        );
+        // Outside iframe stays white background.
+        let bg = raster.get_pixel(300, 250).0;
+        assert!(
+            bg[0] > 240 && bg[1] > 240 && bg[2] > 240,
+            "expected white parent background at (300,250), got {bg:?}"
+        );
+        server.abort();
+    }
+
+    #[cfg(feature = "render")]
+    #[tokio::test]
+    async fn iframe_fetches_external_stylesheet_and_styles_composited_screenshot() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind loopback");
+        let addr = listener.local_addr().expect("local addr");
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let n = stream.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let path = req
+                        .lines()
+                        .next()
+                        .and_then(|line| line.split_whitespace().nth(1))
+                        .unwrap_or("/");
+                    let (ct, body) = match path {
+                        "/" => (
+                            "text/html; charset=utf-8",
+                            format!(
+                                "<!doctype html><html><head><style>\
+                                 html,body{{margin:0;padding:0;background:#ffffff;}}\
+                                 iframe{{position:absolute;left:20px;top:20px;width:240px;height:180px;border:0;}}\
+                                 </style></head><body>\
+                                 <iframe src=\"http://{addr}/child\"></iframe>\
+                                 </body></html>"
+                            ),
+                        ),
+                        "/child" => (
+                            "text/html; charset=utf-8",
+                            "<!doctype html><html><head>\
+                             <link rel=\"stylesheet\" href=\"/style.css\">\
+                             </head><body><div id=\"panel\"></div></body></html>"
+                                .to_string(),
+                        ),
+                        "/style.css" => (
+                            "text/css; charset=utf-8",
+                            "html,body{margin:0;padding:0;}\
+                             #panel{width:240px;height:180px;background:rgb(240, 100, 20);}"
+                                .to_string(),
+                        ),
+                        _ => ("text/plain", "not found".to_string()),
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: {ct}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let context = std::sync::Arc::new(crate::BrowserContext::with_storage_and_network(
+            "iframe-ext-css-test".to_string(),
+            None,
+            false,
+            None,
+            None,
+            true,
+        ));
+        let mut page = super::Page::new("iframe-ext-css-test".to_string(), context);
+        page.set_viewport((400.0, 300.0));
+        page.navigate(&format!("http://{addr}/"))
+            .await
+            .expect("navigate parent");
+        page.settle(300).await;
+
+        let raster = page
+            .screenshot_raster_with_animation_sample(
+                (400.0, 300.0),
+                obscura_js::AnimationSample::default(),
+            )
+            .expect("parent raster");
+        let px = raster.get_pixel(140, 110).0;
+        assert!(
+            px[0] > 210 && px[1] > 70 && px[1] < 130 && px[2] < 50,
+            "expected externally styled child iframe orange panel at (140,110), got {px:?}"
+        );
+        server.abort();
     }
 
     #[test]
