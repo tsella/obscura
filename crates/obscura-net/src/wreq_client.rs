@@ -26,10 +26,11 @@ use crate::client::{
     chrome_client_hints, cors_required, env_allows_private_network, error_chain,
     estimate_header_map_bytes, fetch_file_url, is_forbidden_ip, redirect_taints_origin,
     request_error, request_fetch_site, request_origin_header, request_referrer,
-    response_too_large, same_site_context, serialized_request_origin, validate_cors_response,
-    validate_request_mode, validate_url, BodyReadFailure, CallbackRegistry, InFlightGuard,
-    NetTrafficSnapshot, NetTrafficStats, ObscuraNetError, RequestInfo, RequestMode,
-    ResourceRequest, Response, SsrfGuardResolver, StealthTlsProfile,
+    response_too_large, same_site_context, serialized_request_origin, ua_supports_client_hints,
+    validate_cors_response, validate_request_mode, validate_url, BodyReadFailure, CallbackRegistry,
+    ClientHintsPolicy, InFlightGuard, NetTrafficSnapshot, NetTrafficStats, ObscuraNetError,
+    RequestInfo, RequestMode, ResourceRequest, ResourceType, Response, SsrfGuardResolver,
+    StealthTlsProfile,
 };
 #[cfg(feature = "stealth")]
 use crate::cookies::{CookieJar, SameSiteContext};
@@ -216,7 +217,10 @@ pub struct StealthHttpClient {
     platform: StealthPlatform,
     tls_profile: StealthTlsProfile,
     user_agent: Option<String>,
-    user_agent_hints: Option<(String, String, &'static str)>,
+    client_hints_policy: ClientHintsPolicy,
+    accept_language: Option<String>,
+    custom_accept: Option<String>,
+    custom_accept_encoding: Option<String>,
 }
 
 /// Scripted fetch exposes these headers before consuming the bounded body.
@@ -313,7 +317,10 @@ impl StealthHttpClient {
             platform,
             tls_profile,
             user_agent: None,
-            user_agent_hints: None,
+            client_hints_policy: ClientHintsPolicy::Auto,
+            accept_language: None,
+            custom_accept: None,
+            custom_accept_encoding: None,
         }
     }
 
@@ -337,13 +344,30 @@ impl StealthHttpClient {
             StealthTlsProfile::Blink => wreq_util::Profile::Chrome145,
             StealthTlsProfile::WebKit => wreq_util::Profile::Safari18_3,
         };
-        let emulation_opts = wreq_util::Emulation::builder()
-            .profile(wreq_profile)
-            .platform(platform.wreq())
-            .build();
+        let mut emulation = {
+            use wreq::IntoEmulation as _;
+            wreq_util::Emulation::builder()
+                .profile(wreq_profile)
+                .platform(platform.wreq())
+                .build()
+                .into_emulation()
+        };
+        // Strip client-level default `sec-ch-ua*` headers from the emulation
+        // template so per-request `ClientHintsPolicy` + `tls_profile` + UA
+        // resolution is the single source of truth and never leaks Client Hints
+        // on `WebKit`, `ClientHintsPolicy::Disabled`, or non-Chromium UAs.
+        let ch_keys: Vec<wreq::header::HeaderName> = emulation
+            .headers
+            .keys()
+            .filter(|name| name.as_str().starts_with("sec-ch-ua"))
+            .cloned()
+            .collect();
+        for key in ch_keys {
+            emulation.headers.remove(&key);
+        }
 
         let mut builder = wreq::Client::builder()
-            .emulation(emulation_opts)
+            .emulation(emulation)
             // Read a folded header line (obs-fold) as Chrome does instead of
             // failing the response. Set after `emulation()`, which overwrites
             // `http1_options`; the Chrome profile leaves them unset.
@@ -416,13 +440,67 @@ impl StealthHttpClient {
         self.platform
     }
 
-    /// Overrides the emulation's User-Agent for every request (`--user-agent`),
-    /// with client hints derived from it. `None` keeps the
-    /// Chrome145 emulation UA and hints of the chosen platform untouched.
+    /// Overrides the emulation's User-Agent for every request (`--user-agent`).
+    /// `None` keeps the emulation UA of the chosen platform untouched.
     pub fn with_user_agent(mut self, user_agent: Option<String>) -> Self {
-        self.user_agent_hints = user_agent.as_deref().map(chrome_client_hints);
         self.user_agent = user_agent;
         self
+    }
+
+    /// Configures how `Sec-CH-UA*` Client Hints headers are emitted on this
+    /// transport. `WebKit` TLS profiles always suppress `Sec-CH-UA*`.
+    pub fn with_client_hints_policy(mut self, policy: ClientHintsPolicy) -> Self {
+        self.client_hints_policy = policy;
+        self
+    }
+
+    /// Configures an explicit `Accept-Language` header value for outgoing
+    /// requests when not overridden by per-request/extra headers.
+    pub fn with_accept_language(mut self, accept_language: Option<String>) -> Self {
+        self.accept_language = accept_language.filter(|s| !s.is_empty());
+        self
+    }
+
+    /// Configures an explicit `Accept` header value for document navigation
+    /// requests when not overridden by per-request/extra headers.
+    pub fn with_custom_accept(mut self, accept: Option<String>) -> Self {
+        self.custom_accept = accept.filter(|s| !s.is_empty());
+        self
+    }
+
+    /// Configures an explicit `Accept-Encoding` header value for outgoing
+    /// requests when not overridden by per-request/extra headers.
+    pub fn with_custom_accept_encoding(mut self, accept_encoding: Option<String>) -> Self {
+        self.custom_accept_encoding = accept_encoding.filter(|s| !s.is_empty());
+        self
+    }
+
+    /// Resolves `(sec-ch-ua, sec-ch-ua-platform, sec-ch-ua-mobile)` uniformly
+    /// across navigation and scripted fetch paths.
+    fn resolve_client_hints(&self, effective_ua: Option<&str>) -> Option<(String, String, String)> {
+        if self.tls_profile == StealthTlsProfile::WebKit {
+            return None;
+        }
+        match &self.client_hints_policy {
+            ClientHintsPolicy::Disabled => None,
+            ClientHintsPolicy::Custom {
+                sec_ch_ua,
+                sec_ch_ua_mobile,
+                sec_ch_ua_platform,
+            } => Some((
+                sec_ch_ua.clone(),
+                sec_ch_ua_platform.clone(),
+                sec_ch_ua_mobile.clone(),
+            )),
+            ClientHintsPolicy::Auto => {
+                let ua = effective_ua.unwrap_or_else(|| self.platform.user_agent());
+                if !ua_supports_client_hints(ua) {
+                    return None;
+                }
+                let (brands, platform, mobile) = chrome_client_hints(ua);
+                Some((brands, platform, mobile.to_string()))
+            }
+        }
     }
 
     /// Browser-generated requests use the same identity as navigation.
@@ -531,11 +609,40 @@ impl StealthHttpClient {
             validate_request_mode(&request, &current_url)?;
             let mut req = self.client()?.request(method.clone(), current_url.as_str());
 
+            let extra_headers = self.extra_headers.read().await;
+            let supplied = request_headers.as_ref();
+            let effective_headers = supplied.unwrap_or(&extra_headers);
+            let has_effective = |name: &str| {
+                effective_headers
+                    .keys()
+                    .any(|key| key.eq_ignore_ascii_case(name))
+            };
+
+            if !has_effective("accept") {
+                let accept_header = if request.resource_type == ResourceType::Document {
+                    self.custom_accept
+                        .as_deref()
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or_else(|| request.accept())
+                } else {
+                    request.accept()
+                };
+                req = req.header("accept", accept_header);
+            }
             req = req
-                .header("accept", request.accept())
                 .header("sec-fetch-site", request_fetch_site(&request, &current_url, redirect_tainted))
                 .header("sec-fetch-mode", request.mode.header_value())
                 .header("sec-fetch-dest", request.destination());
+            if let Some(accept_encoding) = self.custom_accept_encoding.as_deref() {
+                if !has_effective("accept-encoding") {
+                    req = req.header("accept-encoding", accept_encoding);
+                }
+            }
+            if let Some(accept_language) = self.accept_language.as_deref() {
+                if !has_effective("accept-language") {
+                    req = req.header("accept-language", accept_language);
+                }
+            }
             if request.mode == RequestMode::Navigate {
                 req = req
                     .header("upgrade-insecure-requests", "1")
@@ -563,22 +670,22 @@ impl StealthHttpClient {
                 req = req.header("Cookie", &cookie_header);
             }
 
-            let extra_headers = self.extra_headers.read().await;
-            let supplied = request_headers.as_ref();
-            let effective_headers = supplied.unwrap_or(&extra_headers);
-            let header_ua = effective_headers.iter().find(|(k, _)| k.eq_ignore_ascii_case("user-agent")).map(|(_, v)| v.as_str());
-            if let Some(ua) = header_ua.or(self.user_agent.as_deref()) {
-                let computed_hints = header_ua.map(chrome_client_hints);
+            let header_ua = effective_headers
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case("user-agent"))
+                .map(|(_, v)| v.as_str());
+            let effective_ua = header_ua.or(self.user_agent.as_deref());
+            if let Some(ua) = effective_ua {
                 req = req.header("user-agent", ua);
-                if let Some((brands, platform, mobile)) = computed_hints.as_ref().or(self.user_agent_hints.as_ref()) {
-                    for (name, value) in [
-                        ("sec-ch-ua", brands.as_str()),
-                        ("sec-ch-ua-platform", platform.as_str()),
-                        ("sec-ch-ua-mobile", *mobile),
-                    ] {
-                        if !effective_headers.keys().any(|key| key.eq_ignore_ascii_case(name)) {
-                            req = req.header(name, value);
-                        }
+            }
+            if let Some((brands, platform, mobile)) = self.resolve_client_hints(effective_ua) {
+                for (name, value) in [
+                    ("sec-ch-ua", brands.as_str()),
+                    ("sec-ch-ua-platform", platform.as_str()),
+                    ("sec-ch-ua-mobile", mobile.as_str()),
+                ] {
+                    if !has_effective(name) {
+                        req = req.header(name, value);
                     }
                 }
             }
@@ -796,27 +903,58 @@ impl StealthHttpClient {
             }
         }
         let extra_headers = self.extra_headers.read().await;
-        let header_ua = headers.iter().find(|(k, _)| k.eq_ignore_ascii_case("user-agent")).map(|(_, v)| v.as_str())
-            .or_else(|| extra_headers.iter().find(|(k, _)| k.eq_ignore_ascii_case("user-agent")).map(|(_, v)| v.as_str()));
-        if let Some(ua) = header_ua.or(self.user_agent.as_deref()) {
-            let computed_hints = header_ua.map(chrome_client_hints);
+        if let Some(accept_encoding) = self.custom_accept_encoding.as_deref() {
+            if !headers
+                .keys()
+                .chain(extra_headers.keys())
+                .any(|key| key.eq_ignore_ascii_case("accept-encoding"))
+            {
+                req = req.header("accept-encoding", accept_encoding);
+            }
+        }
+        if let Some(accept_language) = self.accept_language.as_deref() {
+            if !headers
+                .keys()
+                .chain(extra_headers.keys())
+                .any(|key| key.eq_ignore_ascii_case("accept-language"))
+            {
+                req = req.header("accept-language", accept_language);
+            }
+        }
+        let header_ua = headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case("user-agent"))
+            .map(|(_, v)| v.as_str())
+            .or_else(|| {
+                extra_headers
+                    .iter()
+                    .find(|(k, _)| k.eq_ignore_ascii_case("user-agent"))
+                    .map(|(_, v)| v.as_str())
+            });
+        let effective_ua = header_ua.or(self.user_agent.as_deref());
+        if let Some(ua) = effective_ua {
             req = req.header("user-agent", ua);
-            if let Some((brands, platform, mobile)) = computed_hints.as_ref().or(self.user_agent_hints.as_ref()) {
-                for (name, value) in [
-                    ("sec-ch-ua", brands.as_str()),
-                    ("sec-ch-ua-platform", platform.as_str()),
-                    ("sec-ch-ua-mobile", *mobile),
-                ] {
-                    if !headers.keys().chain(extra_headers.keys()).any(|key| key.eq_ignore_ascii_case(name)) {
-                        req = req.header(name, value);
-                    }
+        }
+        if let Some((brands, platform, mobile)) = self.resolve_client_hints(effective_ua) {
+            for (name, value) in [
+                ("sec-ch-ua", brands.as_str()),
+                ("sec-ch-ua-platform", platform.as_str()),
+                ("sec-ch-ua-mobile", mobile.as_str()),
+            ] {
+                if !headers
+                    .keys()
+                    .chain(extra_headers.keys())
+                    .any(|key| key.eq_ignore_ascii_case(name))
+                {
+                    req = req.header(name, value);
                 }
             }
         }
         for (k, v) in extra_headers.iter().filter(|(k, _)| !k.eq_ignore_ascii_case("user-agent")) {
-            if (k.eq_ignore_ascii_case("sec-ch-ua") || k.eq_ignore_ascii_case("sec-ch-ua-platform")
-                || k.eq_ignore_ascii_case("sec-ch-ua-mobile"))
-                && headers.keys().any(|name| name.eq_ignore_ascii_case(k)) {
+            // `wreq::RequestBuilder::header()` appends rather than replacing;
+            // skip any `extra_headers` key overridden by per-request `headers`
+            // so duplicate wire headers are never emitted.
+            if headers.keys().any(|name| name.eq_ignore_ascii_case(k)) {
                 continue;
             }
             req = req.header(k.as_str(), v.as_str());
@@ -1244,6 +1382,7 @@ mod tests {
         let client = StealthHttpClient {
             client: Ok(wreq::Client::builder().no_proxy().build().unwrap()),
             allow_private_network: true,
+            allow_loopback_proxy: false,
             allow_file_access: false,
             block_trackers: true,
             cookie_jar: Arc::new(CookieJar::new()),
@@ -1251,8 +1390,12 @@ mod tests {
             in_flight: Arc::new(std::sync::atomic::AtomicU32::new(0)),
             traffic: Arc::new(crate::NetTrafficStats::default()),
             platform: StealthPlatform::Windows,
+            tls_profile: crate::client::StealthTlsProfile::Blink,
             user_agent: None,
-            user_agent_hints: None,
+            client_hints_policy: crate::client::ClientHintsPolicy::Auto,
+            accept_language: None,
+            custom_accept: None,
+            custom_accept_encoding: None,
         };
         let url = Url::parse(&format!("http://127.0.0.1:{port}/")).unwrap();
         let error = client
@@ -1367,5 +1510,236 @@ mod tests {
             .await
             .expect("loopback hostname must be reachable with the opt-in");
         assert_eq!(resp.status, 200);
+    }
+
+    /// Captures the raw HTTP/1.1 request headers sent over a single loopback
+    /// TCP connection and replies `200 OK`.
+    fn spawn_raw_header_echo() -> (Url, std::thread::JoinHandle<String>) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = Url::parse(&format!("http://{}/doc", listener.local_addr().unwrap())).unwrap();
+        let handle = std::thread::spawn(move || {
+            let (mut socket, _) = listener.accept().unwrap();
+            let mut request = Vec::new();
+            let mut buf = [0u8; 4096];
+            while !request.windows(4).any(|part| part == b"\r\n\r\n") {
+                let n = Read::read(&mut socket, &mut buf).unwrap();
+                assert!(n > 0);
+                request.extend_from_slice(&buf[..n]);
+            }
+            Write::write_all(
+                &mut socket,
+                b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+            )
+            .unwrap();
+            String::from_utf8(request).unwrap()
+        });
+        (url, handle)
+    }
+
+    #[tokio::test]
+    async fn stealth_client_hints_and_header_parity_on_wire() {
+        use crate::client::{ClientHintsPolicy, StealthTlsProfile};
+
+        let safari_ua = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.3 Safari/605.1.15";
+        let gecko_ua = "Mozilla/5.0 (X11; Linux x86_64; rv:136.0) Gecko/20100101 Firefox/136.0";
+        let custom_accept = "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8";
+        let custom_lang = "de-DE,de;q=0.9,en;q=0.8";
+        let custom_enc = "gzip, deflate, br";
+
+        for scripted in [false, true] {
+            // 1. WebKit TLS profile + Safari UA -> zero sec-ch-ua* headers on the wire.
+            let (url, server) = spawn_raw_header_echo();
+            let webkit_client = StealthHttpClient::with_proxy_platform_loopback_and_profile(
+                Arc::new(CookieJar::new()),
+                None,
+                true,
+                false,
+                StealthPlatform::MacOS,
+                StealthTlsProfile::WebKit,
+            )
+            .with_user_agent(Some(safari_ua.to_string()))
+            .with_accept_language(Some(custom_lang.to_string()))
+            .with_custom_accept(Some(custom_accept.to_string()))
+            .with_custom_accept_encoding(Some(custom_enc.to_string()));
+            let resp = if scripted {
+                webkit_client
+                    .send_single("GET", &url, &std::collections::HashMap::new(), &[], true, true)
+                    .await
+                    .unwrap()
+            } else {
+                webkit_client.fetch(&url).await.unwrap()
+            };
+            assert_eq!(resp.status, 200);
+            let wire = server.join().unwrap().to_ascii_lowercase();
+            assert!(
+                !wire.contains("sec-ch-ua"),
+                "WebKit stealth transport must emit zero sec-ch-ua* headers (scripted={scripted}): {wire}"
+            );
+            assert!(wire.contains(&format!("accept-language: {custom_lang}").to_ascii_lowercase()), "{wire}");
+            assert!(wire.contains(&format!("accept-encoding: {custom_enc}")), "{wire}");
+            if !scripted {
+                assert!(wire.contains(&format!("accept: {custom_accept}")), "{wire}");
+            }
+
+            // 2. Blink TLS profile + ClientHintsPolicy::Disabled -> zero sec-ch-ua* headers.
+            let (url, server) = spawn_raw_header_echo();
+            let disabled_client = StealthHttpClient::with_proxy_platform_loopback_and_profile(
+                Arc::new(CookieJar::new()),
+                None,
+                true,
+                false,
+                StealthPlatform::Windows,
+                StealthTlsProfile::Blink,
+            )
+            .with_client_hints_policy(ClientHintsPolicy::Disabled);
+            let resp = if scripted {
+                disabled_client
+                    .send_single("GET", &url, &std::collections::HashMap::new(), &[], true, true)
+                    .await
+                    .unwrap()
+            } else {
+                disabled_client.fetch(&url).await.unwrap()
+            };
+            assert_eq!(resp.status, 200);
+            let wire = server.join().unwrap().to_ascii_lowercase();
+            assert!(
+                !wire.contains("sec-ch-ua"),
+                "ClientHintsPolicy::Disabled must strip wreq default sec-ch-ua* (scripted={scripted}): {wire}"
+            );
+
+            // 3. Blink TLS profile + ClientHintsPolicy::Auto + Gecko UA -> zero sec-ch-ua* headers.
+            let (url, server) = spawn_raw_header_echo();
+            let gecko_client = StealthHttpClient::with_proxy_platform_loopback_and_profile(
+                Arc::new(CookieJar::new()),
+                None,
+                true,
+                false,
+                StealthPlatform::Linux,
+                StealthTlsProfile::Blink,
+            )
+            .with_user_agent(Some(gecko_ua.to_string()));
+            let resp = if scripted {
+                gecko_client
+                    .send_single("GET", &url, &std::collections::HashMap::new(), &[], true, true)
+                    .await
+                    .unwrap()
+            } else {
+                gecko_client.fetch(&url).await.unwrap()
+            };
+            assert_eq!(resp.status, 200);
+            let wire = server.join().unwrap().to_ascii_lowercase();
+            assert!(
+                !wire.contains("sec-ch-ua"),
+                "Non-Chromium UA under ClientHintsPolicy::Auto must emit zero sec-ch-ua* (scripted={scripted}): {wire}"
+            );
+
+            // 4. Blink TLS profile + ClientHintsPolicy::Custom + custom headers -> exact wire parity.
+            let (url, server) = spawn_raw_header_echo();
+            let custom_ch_ua = "\"Chromium\";v=\"145\", \"Not:A-Brand\";v=\"99\"";
+            let custom_ch_plat = "\"macOS\"";
+            let custom_ch_mob = "?0";
+            let custom_client = StealthHttpClient::with_proxy_platform_loopback_and_profile(
+                Arc::new(CookieJar::new()),
+                None,
+                true,
+                false,
+                StealthPlatform::MacOS,
+                StealthTlsProfile::Blink,
+            )
+            .with_client_hints_policy(ClientHintsPolicy::Custom {
+                sec_ch_ua: custom_ch_ua.to_string(),
+                sec_ch_ua_mobile: custom_ch_mob.to_string(),
+                sec_ch_ua_platform: custom_ch_plat.to_string(),
+            })
+            .with_accept_language(Some(custom_lang.to_string()))
+            .with_custom_accept(Some(custom_accept.to_string()))
+            .with_custom_accept_encoding(Some(custom_enc.to_string()));
+            let resp = if scripted {
+                custom_client
+                    .send_single("GET", &url, &std::collections::HashMap::new(), &[], true, true)
+                    .await
+                    .unwrap()
+            } else {
+                custom_client.fetch(&url).await.unwrap()
+            };
+            assert_eq!(resp.status, 200);
+            let wire = server.join().unwrap();
+            let wire_lower = wire.to_ascii_lowercase();
+            assert!(
+                wire_lower.contains(&format!("sec-ch-ua: {}", custom_ch_ua.to_ascii_lowercase())),
+                "{wire}"
+            );
+            assert!(
+                wire_lower.contains(&format!(
+                    "sec-ch-ua-platform: {}",
+                    custom_ch_plat.to_ascii_lowercase()
+                )),
+                "{wire}"
+            );
+            assert!(wire_lower.contains("sec-ch-ua-mobile: ?0"), "{wire}");
+            assert!(
+                wire_lower.contains(&format!("accept-language: {}", custom_lang.to_ascii_lowercase())),
+                "{wire}"
+            );
+            assert!(wire_lower.contains(&format!("accept-encoding: {custom_enc}")), "{wire}");
+            assert_eq!(wire_lower.matches("\r\naccept-language:").count(), 1, "{wire}");
+            assert_eq!(wire_lower.matches("\r\naccept-encoding:").count(), 1, "{wire}");
+            assert_eq!(wire_lower.matches("\r\nuser-agent:").count(), 1, "{wire}");
+            if !scripted {
+                assert!(wire_lower.contains(&format!("accept: {custom_accept}")), "{wire}");
+                assert_eq!(wire_lower.matches("\r\naccept:").count(), 1, "{wire}");
+            }
+
+            // 5. Per-request & extra_headers overrides of Accept / Accept-Language / Accept-Encoding
+            //    must replace without emitting duplicate wire headers.
+            let (url, server) = spawn_raw_header_echo();
+            let override_client = StealthHttpClient::with_proxy_platform_loopback_and_profile(
+                Arc::new(CookieJar::new()),
+                None,
+                true,
+                false,
+                StealthPlatform::MacOS,
+                StealthTlsProfile::Blink,
+            )
+            .with_client_hints_policy(ClientHintsPolicy::Disabled)
+            .with_accept_language(Some(custom_lang.to_string()))
+            .with_custom_accept(Some(custom_accept.to_string()))
+            .with_custom_accept_encoding(Some(custom_enc.to_string()));
+            {
+                let mut extra = override_client.extra_headers.write().await;
+                extra.insert("Accept-Language".to_string(), "es-ES,es;q=0.9".to_string());
+                extra.insert("Accept-Encoding".to_string(), "gzip, br".to_string());
+                extra.insert("Accept".to_string(), "application/json".to_string());
+            }
+            let resp = if scripted {
+                let mut req_headers = std::collections::HashMap::new();
+                req_headers.insert("accept-language".to_string(), "ja-JP,ja;q=0.9".to_string());
+                req_headers.insert("accept-encoding".to_string(), "gzip".to_string());
+                req_headers.insert("accept".to_string(), "text/plain".to_string());
+                override_client
+                    .send_single("GET", &url, &req_headers, &[], true, true)
+                    .await
+                    .unwrap()
+            } else {
+                override_client.fetch(&url).await.unwrap()
+            };
+            assert_eq!(resp.status, 200);
+            let wire = server.join().unwrap();
+            let wire_lower = wire.to_ascii_lowercase();
+            assert!(!wire_lower.contains("sec-ch-ua"), "{wire}");
+            assert_eq!(wire_lower.matches("\r\naccept:").count(), 1, "{wire}");
+            assert_eq!(wire_lower.matches("\r\naccept-language:").count(), 1, "{wire}");
+            assert_eq!(wire_lower.matches("\r\naccept-encoding:").count(), 1, "{wire}");
+            assert_eq!(wire_lower.matches("\r\nuser-agent:").count(), 1, "{wire}");
+            if scripted {
+                assert!(wire_lower.contains("accept-language: ja-jp,ja;q=0.9"), "{wire}");
+                assert!(wire_lower.contains("accept-encoding: gzip\r\n"), "{wire}");
+                assert!(wire_lower.contains("accept: text/plain\r\n"), "{wire}");
+            } else {
+                assert!(wire_lower.contains("accept-language: es-es,es;q=0.9"), "{wire}");
+                assert!(wire_lower.contains("accept-encoding: gzip, br\r\n"), "{wire}");
+                assert!(wire_lower.contains("accept: application/json\r\n"), "{wire}");
+            }
+        }
     }
 }

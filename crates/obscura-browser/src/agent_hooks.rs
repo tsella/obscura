@@ -2542,4 +2542,87 @@ mod tests {
             Some("undefined")
         );
     }
+
+    #[cfg(feature = "stealth")]
+    #[tokio::test(flavor = "current_thread")]
+    async fn page_stealth_client_forwards_context_headers_and_suppresses_webkit_client_hints() {
+        use std::io::{Read, Write};
+        use obscura_net::{ClientHintsPolicy, StealthPlatform, StealthTlsProfile};
+
+        let spawn_echo = || {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let url = format!("http://{}/", listener.local_addr().unwrap());
+            let handle = std::thread::spawn(move || {
+                let (mut socket, _) = listener.accept().unwrap();
+                let mut req = Vec::new();
+                let mut buf = [0u8; 4096];
+                while !req.windows(4).any(|w| w == b"\r\n\r\n") {
+                    let n = Read::read(&mut socket, &mut buf).unwrap();
+                    assert!(n > 0);
+                    req.extend_from_slice(&buf[..n]);
+                }
+                let body = "<!doctype html><html><body>ok</body></html>";
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                Write::write_all(&mut socket, resp.as_bytes()).unwrap();
+                String::from_utf8(req).unwrap()
+            });
+            (url, handle)
+        };
+
+        let safari_ua = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.3 Safari/605.1.15";
+        let custom_accept = "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8";
+        let custom_lang = "fr-FR,fr;q=0.9";
+        let custom_enc = "gzip, deflate, br";
+
+        // 1. Page::new forwards context.http_client headers + WebKit profile + ClientHintsPolicy::Disabled.
+        let mut ctx = BrowserContext::with_proxy_options(
+            String::from("stealth-webkit-ctx"),
+            None,
+            true,
+            true,
+            false,
+        );
+        ctx.stealth_platform = StealthPlatform::MacOS;
+        ctx.user_agent_override = Some(safari_ua.to_string());
+        ctx.http_client.set_block_trackers(false);
+        ctx.http_client
+            .set_client_hints_policy(ClientHintsPolicy::Disabled)
+            .await;
+        ctx.http_client.set_accept_language(custom_lang).await;
+        ctx.http_client
+            .set_custom_accept(Some(custom_accept.to_string()))
+            .await;
+        ctx.http_client
+            .set_custom_accept_encoding(Some(custom_enc.to_string()))
+            .await;
+        if let Some(http) = Arc::get_mut(&mut ctx.http_client) {
+            http.set_stealth_tls_profile(StealthTlsProfile::WebKit);
+        }
+
+        let mut page = Page::new(String::from("stealth-webkit-page"), Arc::new(ctx));
+        let (url, server) = spawn_echo();
+        page.navigate(&url).await.expect("webkit stealth navigate");
+        let wire = server.join().unwrap().to_ascii_lowercase();
+        assert!(!wire.contains("sec-ch-ua"), "WebKit Page::new leaked sec-ch-ua: {wire}");
+        assert!(wire.contains(&format!("accept-language: {}", custom_lang.to_ascii_lowercase())), "{wire}");
+        assert!(wire.contains(&format!("accept: {custom_accept}")), "{wire}");
+        assert!(wire.contains(&format!("accept-encoding: {custom_enc}")), "{wire}");
+
+        // 2. Switching profile via Page::set_stealth_tls_profile preserves all forwarded headers/policies.
+        page.set_stealth_tls_profile(StealthTlsProfile::Blink);
+        let (url2, server2) = spawn_echo();
+        page.navigate(&url2).await.expect("blink disabled-hints navigate");
+        let wire2 = server2.join().unwrap().to_ascii_lowercase();
+        assert!(
+            !wire2.contains("sec-ch-ua"),
+            "set_stealth_tls_profile(Blink) must preserve ClientHintsPolicy::Disabled: {wire2}"
+        );
+        assert!(wire2.contains(&format!("accept-language: {}", custom_lang.to_ascii_lowercase())), "{wire2}");
+        assert!(wire2.contains(&format!("accept: {custom_accept}")), "{wire2}");
+        assert!(wire2.contains(&format!("accept-encoding: {custom_enc}")), "{wire2}");
+    }
 }

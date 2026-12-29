@@ -1283,7 +1283,7 @@ pub enum ClientHintsPolicy {
 
 /// Returns `true` when the given User-Agent belongs to a Chromium-family
 /// browser that sends `Sec-CH-UA*` Client Hints.
-fn ua_supports_client_hints(ua: &str) -> bool {
+pub(crate) fn ua_supports_client_hints(ua: &str) -> bool {
     let lower = ua.to_ascii_lowercase();
     if lower.contains("firefox/") && !lower.contains("chrome/") && !lower.contains("chromium/") {
         return false;

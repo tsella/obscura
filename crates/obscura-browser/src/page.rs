@@ -1445,6 +1445,53 @@ struct InitialStylesheetPlan {
     pending: Vec<(String, Url, u8)>,
 }
 
+#[cfg(feature = "stealth")]
+fn build_stealth_client_from_context(
+    context: &BrowserContext,
+    http_client: &ObscuraHttpClient,
+    platform: obscura_net::StealthPlatform,
+    tls_profile: obscura_net::StealthTlsProfile,
+) -> StealthHttpClient {
+    let client_hints_policy = http_client
+        .client_hints_policy
+        .try_read()
+        .map(|g| g.clone())
+        .unwrap_or_default();
+    let accept_language = http_client
+        .accept_language
+        .try_read()
+        .ok()
+        .map(|g| g.clone())
+        .filter(|s| !s.is_empty());
+    let custom_accept = http_client
+        .custom_accept
+        .try_read()
+        .ok()
+        .and_then(|g| g.clone())
+        .filter(|s| !s.is_empty());
+    let custom_accept_encoding = http_client
+        .custom_accept_encoding
+        .try_read()
+        .ok()
+        .and_then(|g| g.clone())
+        .filter(|s| !s.is_empty());
+    let mut client = StealthHttpClient::with_proxy_platform_loopback_and_profile(
+        context.cookie_jar.clone(),
+        context.proxy_url.as_deref(),
+        context.allow_private_network,
+        context.allow_loopback_proxy,
+        platform,
+        tls_profile,
+    )
+    .with_user_agent(context.user_agent_override.clone())
+    .with_client_hints_policy(client_hints_policy)
+    .with_accept_language(accept_language)
+    .with_custom_accept(custom_accept)
+    .with_custom_accept_encoding(custom_accept_encoding);
+    client.allow_file_access = context.allow_file_access;
+    client
+}
+
 impl Page {
     pub fn new(id: String, context: Arc<BrowserContext>) -> Self {
         let http_client = context.http_client.clone();
@@ -1463,16 +1510,12 @@ impl Page {
             // Clash-style mixed-mode proxy and breaks plain SOCKS5 servers
             // like `ssh -ND` (#160).
             let tls_profile = http_client.stealth_tls_profile();
-            let mut client = StealthHttpClient::with_proxy_platform_loopback_and_profile(
-                context.cookie_jar.clone(),
-                context.proxy_url.as_deref(),
-                context.allow_private_network,
-                context.allow_loopback_proxy,
+            Some(Arc::new(build_stealth_client_from_context(
+                &context,
+                &http_client,
                 context.stealth_platform,
                 tls_profile,
-            ).with_user_agent(context.user_agent_override.clone());
-            client.allow_file_access = context.allow_file_access;
-            Some(Arc::new(client))
+            )))
         } else {
             None
         };
@@ -6871,15 +6914,12 @@ impl Page {
         #[cfg(feature = "stealth")]
         if let Some(existing) = self.stealth_client.as_ref() {
             if existing.tls_profile() != profile {
-                let mut client = StealthHttpClient::with_proxy_platform_loopback_and_profile(
-                    existing.cookie_jar.clone(),
-                    self.context.proxy_url.as_deref(),
-                    self.context.allow_private_network,
-                    self.context.allow_loopback_proxy,
+                let mut client = build_stealth_client_from_context(
+                    &self.context,
+                    &self.http_client,
                     existing.platform(),
                     profile,
-                )
-                .with_user_agent(self.context.user_agent_override.clone());
+                );
                 client.allow_file_access = existing.allow_file_access;
                 client.block_trackers = existing.block_trackers;
                 if let Ok(headers) = existing.extra_headers.try_read() {
