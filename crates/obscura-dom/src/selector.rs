@@ -16,8 +16,9 @@ use selectors::visitor::SelectorVisitor;
 use selectors::{Element, OpaqueElement, SelectorList};
 
 use crate::tree::{
-    DomTree, DomTreeInner, FxHashMap, Node, NodeData, NodeId, NODE_FLAG_HAS_CHILDREN,
-    NODE_KIND_ELEMENT, NODE_KIND_FREE, NODE_KIND_MASK,
+    ascii_lower_tag_nibble, DomTree, DomTreeInner, FxHashMap, Node, NodeData, NodeId,
+    NODE_FLAG_MAY_HAVE_ELEMENT_CHILD, NODE_KIND_ELEMENT, NODE_KIND_FREE, NODE_KIND_MASK,
+    NODE_TAG_NIBBLE_SHIFT,
 };
 
 #[inline]
@@ -1187,6 +1188,9 @@ impl SubjectPreFilter {
                 return false;
             }
         }
+        if attrs.is_empty() {
+            return self.id.is_none() && self.classes.is_empty() && self.attr.is_none();
+        }
         if let Some(id) = &self.id {
             let found = attrs.iter().any(|a| {
                 a.name.prefix.is_none()
@@ -1194,11 +1198,6 @@ impl SubjectPreFilter {
                     && case_sensitivity.eq(a.value.as_bytes(), id.as_str().as_bytes())
             });
             if !found {
-                return false;
-            }
-        }
-        if let Some(attr) = &self.attr {
-            if !attr.matches(is_html, attrs) {
                 return false;
             }
         }
@@ -1216,6 +1215,11 @@ impl SubjectPreFilter {
                 if !class_attr_contains(class_attr, cls.as_str().as_bytes(), case_sensitivity) {
                     return false;
                 }
+            }
+        }
+        if let Some(attr) = &self.attr {
+            if !attr.matches(is_html, attrs) {
+                return false;
             }
         }
         true
@@ -1252,16 +1256,27 @@ enum FastSelector {
 struct CachedSelector {
     list: SelectorList<ObscuraSelector>,
     subject_tag_hashes: SubjectTagHashes,
+    /// Bitmask over the 16 4-bit tag nibbles stored in `DomTreeInner::node_kinds`.
+    /// `u16::MAX` means any element tag may match.
+    subject_tag_nibble_mask: u16,
+    /// Innermost required ancestor `#id` for a single selector whose combinators
+    /// from subject up to that `#id` are strictly `Descendant` or `Child`.
+    /// Used only when `!inner.quirks && !inner.ambiguous_ids.contains(id)`.
+    ancestor_id: Option<CssString>,
     fast: FastSelector,
 }
 
 impl CachedSelector {
     fn from_list(list: SelectorList<ObscuraSelector>) -> Self {
         let subject_tag_hashes = compute_subject_tag_hashes(&list);
+        let ancestor_id = compute_required_ancestor_id(&list);
         let fast = classify_fast_selector(&list);
+        let subject_tag_nibble_mask = compute_subject_tag_nibble_mask(&fast);
         Self {
             list,
             subject_tag_hashes,
+            subject_tag_nibble_mask,
+            ancestor_id,
             fast,
         }
     }
@@ -1274,6 +1289,99 @@ impl CachedSelector {
         hashes.iter().any(|&(orig, lower)| {
             inner.element_name_hashes.contains(&orig) || inner.element_name_hashes.contains(&lower)
         })
+    }
+}
+
+fn compute_subject_tag_nibble_mask(fast: &FastSelector) -> u16 {
+    match fast {
+        FastSelector::Tag { lower, .. }
+        | FastSelector::TagClass { lower, .. }
+        | FastSelector::TagAttr { lower, .. } => 1u16 << ascii_lower_tag_nibble(lower.as_ref()),
+        FastSelector::TagList(tags) => {
+            let mut mask = 0u16;
+            for (_, lower) in tags.iter() {
+                mask |= 1u16 << ascii_lower_tag_nibble(lower.as_ref());
+            }
+            mask
+        }
+        FastSelector::General(Some(pf)) => match &pf.local {
+            Some((_, lower)) => 1u16 << ascii_lower_tag_nibble(lower.as_ref()),
+            None => u16::MAX,
+        },
+        _ => u16::MAX,
+    }
+}
+
+/// Extract the rightmost required ancestor `#id` from a single selector when
+/// every combinator between the subject and that ancestor is `Descendant` or
+/// `Child`. Never crosses sibling, shadow, or pseudo-element combinators.
+fn compute_required_ancestor_id(list: &SelectorList<ObscuraSelector>) -> Option<CssString> {
+    use parser::{Combinator, Component};
+    let slice = list.slice();
+    if slice.len() != 1 {
+        return None;
+    }
+    let mut in_ancestor = false;
+    for comp in slice[0].iter_raw_match_order() {
+        match comp {
+            Component::Combinator(Combinator::Descendant | Combinator::Child) => {
+                in_ancestor = true;
+            }
+            Component::Combinator(_) => {
+                return None;
+            }
+            Component::ID(id) if in_ancestor => {
+                return Some(id.clone());
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+enum ScopedWalkRoot {
+    /// Walk descendants of this node (either `root` itself or the unique `#id`
+    /// ancestor strictly beneath `root`).
+    Root(NodeId),
+    /// Proven impossible for any descendant of `root` to match.
+    Empty,
+}
+
+/// Resolve a duplicate-ID-safe walk root for a complex selector that requires
+/// `ancestor_id` on some strict ancestor of every matching subject.
+#[inline]
+fn resolve_scoped_walk_root(
+    inner: &DomTreeInner,
+    root: NodeId,
+    ancestor_id: Option<&CssString>,
+) -> ScopedWalkRoot {
+    let Some(id) = ancestor_id else {
+        return ScopedWalkRoot::Root(root);
+    };
+    if inner.quirks {
+        return ScopedWalkRoot::Root(root);
+    }
+    let id_str = id.as_str();
+    if inner.ambiguous_ids.contains(id_str) {
+        return ScopedWalkRoot::Root(root);
+    }
+    let Some(&id_node) = inner.id_index.get(id_str) else {
+        return ScopedWalkRoot::Empty;
+    };
+    let valid_id_node = inner
+        .nodes
+        .get(id_node.index())
+        .and_then(Option::as_ref)
+        .is_some_and(|node| node.get_local_attr(&local_name!("id")) == Some(id_str));
+    if !valid_id_node {
+        return ScopedWalkRoot::Root(root);
+    }
+    if DomTree::is_inclusive_ancestor_inner(inner, root, id_node) {
+        ScopedWalkRoot::Root(id_node)
+    } else if DomTree::is_inclusive_ancestor_inner(inner, id_node, root) {
+        ScopedWalkRoot::Root(root)
+    } else {
+        ScopedWalkRoot::Empty
     }
 }
 
@@ -1512,11 +1620,15 @@ fn node_matches_tag(node: &Node, orig: &LocalName, lower: &LocalName) -> bool {
 /// Preorder walk over all descendant elements of `root` inside an already
 /// borrowed `DomTreeInner`, honoring the arena-size cycle backstop.
 /// Uses an inline stack array for typical tree depths (<= 32) to avoid heap
-/// allocation per query. Stops early if `visit` returns `false`.
+/// allocation per query. When `tag_nibble_mask != u16::MAX`, skips leaf
+/// elements whose 4-bit tag nibble in `node_kinds` cannot match without loading
+/// the full 88 B `Node`, and skips invoking `visit` for non-matching parents.
+/// Stops early if `visit` returns `false`.
 #[inline]
 fn walk_descendant_elements_inner(
     inner: &DomTreeInner,
     root: NodeId,
+    tag_nibble_mask: u16,
     mut visit: impl FnMut(NodeId, &Node) -> bool,
 ) {
     let nodes = inner.nodes.as_slice();
@@ -1542,9 +1654,14 @@ fn walk_descendant_elements_inner(
         let idx = desc_id.index();
         let kind = *kinds.get(idx).unwrap_or(&NODE_KIND_FREE);
         let is_element = (kind & NODE_KIND_MASK) == NODE_KIND_ELEMENT;
-        // Fast-skip leaf non-elements (Text, Comment, Doctype, PI, Free) using
-        // the dense side-tables without loading the full `Node` cache line.
-        if !is_element && (kind & NODE_FLAG_HAS_CHILDREN) == 0 {
+        let may_descend = (kind & NODE_FLAG_MAY_HAVE_ELEMENT_CHILD) != 0;
+        let tag_matches = is_element
+            && (tag_nibble_mask == u16::MAX
+                || ((tag_nibble_mask >> ((kind >> NODE_TAG_NIBBLE_SHIFT) & 0x0F)) & 1) != 0);
+        // Fast-skip nodes that cannot match and have no element descendants
+        // (Text, Comment, Doctype, PI, Free, and non-matching text-only/leaf
+        // Elements) using the dense side-tables without loading the 88 B `Node`.
+        if !tag_matches && !may_descend {
             next = if let Some(sibling) = links.get(idx).and_then(|l| l.1) {
                 Some(sibling)
             } else if !overflow_stack.is_empty() {
@@ -1568,20 +1685,24 @@ fn walk_descendant_elements_inner(
             };
             continue;
         };
-        if is_element && !visit(desc_id, node) {
+        if tag_matches && !visit(desc_id, node) {
             break;
         }
-        if let Some(child) = node.first_child {
-            if let Some(sibling) = node.next_sibling {
-                if inline_len < inline_stack.len() && overflow_stack.is_empty() {
-                    inline_stack[inline_len] = sibling;
-                    inline_len += 1;
-                } else {
-                    overflow_stack.push(sibling);
+        if may_descend {
+            if let Some(child) = node.first_child {
+                if let Some(sibling) = node.next_sibling {
+                    if inline_len < inline_stack.len() && overflow_stack.is_empty() {
+                        inline_stack[inline_len] = sibling;
+                        inline_len += 1;
+                    } else {
+                        overflow_stack.push(sibling);
+                    }
                 }
+                next = Some(child);
+                continue;
             }
-            next = Some(child);
-        } else if let Some(sibling) = node.next_sibling {
+        }
+        if let Some(sibling) = node.next_sibling {
             next = Some(sibling);
         } else if !overflow_stack.is_empty() {
             next = overflow_stack.pop();
@@ -1698,10 +1819,11 @@ impl DomTree {
         } else {
             CaseSensitivity::CaseSensitive
         };
+        let tag_mask = cached.subject_tag_nibble_mask;
         let mut found = None;
         match &cached.fast {
             FastSelector::Tag { orig, lower } => {
-                walk_descendant_elements_inner(&inner, root, |id, node| {
+                walk_descendant_elements_inner(&inner, root, tag_mask, |id, node| {
                     if node_matches_tag(node, orig, lower) {
                         found = Some(id);
                         return false;
@@ -1711,7 +1833,7 @@ impl DomTree {
                 return Ok(found);
             }
             FastSelector::TagList(tags) => {
-                walk_descendant_elements_inner(&inner, root, |id, node| {
+                walk_descendant_elements_inner(&inner, root, tag_mask, |id, node| {
                     if tags
                         .iter()
                         .any(|(orig, lower)| node_matches_tag(node, orig, lower))
@@ -1725,7 +1847,7 @@ impl DomTree {
             }
             FastSelector::Class(cls) => {
                 let target = cls.as_str().as_bytes();
-                walk_descendant_elements_inner(&inner, root, |id, node| {
+                walk_descendant_elements_inner(&inner, root, tag_mask, |id, node| {
                     if node
                         .get_local_attr(&local_name!("class"))
                         .is_some_and(|attr| class_attr_contains(attr, target, case_sensitivity))
@@ -1739,7 +1861,7 @@ impl DomTree {
             }
             FastSelector::Id(target_id) => {
                 let target = target_id.as_str().as_bytes();
-                walk_descendant_elements_inner(&inner, root, |id, node| {
+                walk_descendant_elements_inner(&inner, root, tag_mask, |id, node| {
                     if node
                         .get_local_attr(&local_name!("id"))
                         .is_some_and(|val| case_sensitivity.eq(val.as_bytes(), target))
@@ -1753,7 +1875,7 @@ impl DomTree {
             }
             FastSelector::TagClass { orig, lower, class } => {
                 let target = class.as_str().as_bytes();
-                walk_descendant_elements_inner(&inner, root, |id, node| {
+                walk_descendant_elements_inner(&inner, root, tag_mask, |id, node| {
                     if node_matches_tag(node, orig, lower)
                         && node
                             .get_local_attr(&local_name!("class"))
@@ -1767,7 +1889,7 @@ impl DomTree {
                 return Ok(found);
             }
             FastSelector::Attr(attr) => {
-                walk_descendant_elements_inner(&inner, root, |id, node| {
+                walk_descendant_elements_inner(&inner, root, tag_mask, |id, node| {
                     if let NodeData::Element { name, attrs, .. } = &node.data {
                         if attr.matches(name.ns == ns!(html), attrs) {
                             found = Some(id);
@@ -1779,7 +1901,7 @@ impl DomTree {
                 return Ok(found);
             }
             FastSelector::TagAttr { orig, lower, attr } => {
-                walk_descendant_elements_inner(&inner, root, |id, node| {
+                walk_descendant_elements_inner(&inner, root, tag_mask, |id, node| {
                     if let NodeData::Element { name, attrs, .. } = &node.data {
                         let is_html = name.ns == ns!(html);
                         let expected = if is_html { lower } else { orig };
@@ -1793,6 +1915,14 @@ impl DomTree {
                 return Ok(found);
             }
             FastSelector::General(prefilter) => {
+                let walk_root = match resolve_scoped_walk_root(
+                    &inner,
+                    root,
+                    cached.ancestor_id.as_ref(),
+                ) {
+                    ScopedWalkRoot::Root(r) => r,
+                    ScopedWalkRoot::Empty => return Ok(None),
+                };
                 let quirks = if inner.quirks {
                     QuirksMode::Quirks
                 } else {
@@ -1820,7 +1950,7 @@ impl DomTree {
                     context.scope_element =
                         Some(BorrowedDomElement::new(self, &inner, root).opaque());
                 }
-                walk_descendant_elements_inner(&inner, root, |desc_id, node| {
+                walk_descendant_elements_inner(&inner, walk_root, tag_mask, |desc_id, node| {
                     if let Some(pf) = prefilter {
                         if !pf.matches(node, case_sensitivity) {
                             return true;
@@ -1867,10 +1997,11 @@ impl DomTree {
         } else {
             CaseSensitivity::CaseSensitive
         };
+        let tag_mask = cached.subject_tag_nibble_mask;
         let mut results = Vec::new();
         match &cached.fast {
             FastSelector::Tag { orig, lower } => {
-                walk_descendant_elements_inner(&inner, root, |id, node| {
+                walk_descendant_elements_inner(&inner, root, tag_mask, |id, node| {
                     if node_matches_tag(node, orig, lower) {
                         results.push(id);
                     }
@@ -1878,7 +2009,7 @@ impl DomTree {
                 });
             }
             FastSelector::TagList(tags) => {
-                walk_descendant_elements_inner(&inner, root, |id, node| {
+                walk_descendant_elements_inner(&inner, root, tag_mask, |id, node| {
                     if tags
                         .iter()
                         .any(|(orig, lower)| node_matches_tag(node, orig, lower))
@@ -1890,7 +2021,7 @@ impl DomTree {
             }
             FastSelector::Class(cls) => {
                 let target = cls.as_str().as_bytes();
-                walk_descendant_elements_inner(&inner, root, |id, node| {
+                walk_descendant_elements_inner(&inner, root, tag_mask, |id, node| {
                     if node
                         .get_local_attr(&local_name!("class"))
                         .is_some_and(|attr| class_attr_contains(attr, target, case_sensitivity))
@@ -1901,8 +2032,24 @@ impl DomTree {
                 });
             }
             FastSelector::Id(target_id) => {
-                let target = target_id.as_str().as_bytes();
-                walk_descendant_elements_inner(&inner, root, |id, node| {
+                let id_str = target_id.as_str();
+                if !inner.quirks && !inner.ambiguous_ids.contains(id_str) {
+                    if let Some(&id_node) = inner.id_index.get(id_str) {
+                        if id_node != root
+                            && DomTree::is_inclusive_ancestor_inner(&inner, root, id_node)
+                            && inner
+                                .nodes
+                                .get(id_node.index())
+                                .and_then(Option::as_ref)
+                                .is_some_and(|n| n.get_local_attr(&local_name!("id")) == Some(id_str))
+                        {
+                            results.push(id_node);
+                        }
+                    }
+                    return Ok(results);
+                }
+                let target = id_str.as_bytes();
+                walk_descendant_elements_inner(&inner, root, tag_mask, |id, node| {
                     if node
                         .get_local_attr(&local_name!("id"))
                         .is_some_and(|val| case_sensitivity.eq(val.as_bytes(), target))
@@ -1914,7 +2061,7 @@ impl DomTree {
             }
             FastSelector::TagClass { orig, lower, class } => {
                 let target = class.as_str().as_bytes();
-                walk_descendant_elements_inner(&inner, root, |id, node| {
+                walk_descendant_elements_inner(&inner, root, tag_mask, |id, node| {
                     if node_matches_tag(node, orig, lower)
                         && node
                             .get_local_attr(&local_name!("class"))
@@ -1926,7 +2073,7 @@ impl DomTree {
                 });
             }
             FastSelector::Attr(attr) => {
-                walk_descendant_elements_inner(&inner, root, |id, node| {
+                walk_descendant_elements_inner(&inner, root, tag_mask, |id, node| {
                     if let NodeData::Element { name, attrs, .. } = &node.data {
                         if attr.matches(name.ns == ns!(html), attrs) {
                             results.push(id);
@@ -1936,7 +2083,7 @@ impl DomTree {
                 });
             }
             FastSelector::TagAttr { orig, lower, attr } => {
-                walk_descendant_elements_inner(&inner, root, |id, node| {
+                walk_descendant_elements_inner(&inner, root, tag_mask, |id, node| {
                     if let NodeData::Element { name, attrs, .. } = &node.data {
                         let is_html = name.ns == ns!(html);
                         let expected = if is_html { lower } else { orig };
@@ -1948,6 +2095,14 @@ impl DomTree {
                 });
             }
             FastSelector::General(prefilter) => {
+                let walk_root = match resolve_scoped_walk_root(
+                    &inner,
+                    root,
+                    cached.ancestor_id.as_ref(),
+                ) {
+                    ScopedWalkRoot::Root(r) => r,
+                    ScopedWalkRoot::Empty => return Ok(results),
+                };
                 let quirks = if inner.quirks {
                     QuirksMode::Quirks
                 } else {
@@ -1971,7 +2126,7 @@ impl DomTree {
                     context.scope_element =
                         Some(BorrowedDomElement::new(self, &inner, root).opaque());
                 }
-                walk_descendant_elements_inner(&inner, root, |desc_id, node| {
+                walk_descendant_elements_inner(&inner, walk_root, tag_mask, |desc_id, node| {
                     if let Some(pf) = prefilter {
                         if !pf.matches(node, case_sensitivity) {
                             return true;
@@ -3060,6 +3215,72 @@ mod tests {
         assert_eq!(matcher.candidate_generation, 1);
         assert!(matcher.mark_candidate(2));
         assert!(!matcher.mark_candidate(2));
+    }
+
+    #[test]
+    fn id_scoped_complex_selectors_are_duplicate_mutation_and_quirks_safe() {
+        // 1. Duplicate IDs: must return matches from BOTH subtrees in document order.
+        let dup_tree = parse_html(
+            "<!doctype html><html><body>\
+             <section id='dup'><a class='hit' href='/1'>one</a></section>\
+             <section id='dup'><a class='hit' href='/2'>two</a></section>\
+             </body></html>",
+        );
+        let hits = dup_tree.query_selector_all("#dup a.hit[href]").unwrap();
+        assert_eq!(hits.len(), 2);
+        assert_eq!(dup_tree.text_content(hits[0]), "one");
+        assert_eq!(dup_tree.text_content(hits[1]), "two");
+        assert_eq!(dup_tree.query_selector_all("#dup").unwrap().len(), 2);
+
+        // 2. Unique ID scoped walk + root-inside-id + unrelated-subtree-root.
+        let tree = parse_html(
+            "<!doctype html><html><body>\
+             <form id='filter-form'><select name='tier'><option value='a'>A</option><option value='b'>B</option></select></form>\
+             <section id='other'><option value='c'>C</option></section>\
+             </body></html>",
+        );
+        let opts = tree
+            .query_selector_all("form#filter-form select[name='tier'] option")
+            .unwrap();
+        assert_eq!(opts.len(), 2);
+        let select = tree.query_selector("select").unwrap().unwrap();
+        // Root is INSIDE `#filter-form`: `#filter-form` is an ancestor of `select`.
+        assert_eq!(
+            tree.query_selector_all_from(select, "form#filter-form option")
+                .unwrap(),
+            opts
+        );
+        // Root is `#other`: neither ancestor nor descendant of `#filter-form`.
+        let other = tree.get_element_by_id("other").unwrap();
+        assert!(tree
+            .query_selector_all_from(other, "form#filter-form option")
+            .unwrap()
+            .is_empty());
+
+        // 3. Mutating an element's `id` via `with_node_mut` invalidates unique-id scoping.
+        tree.with_node_mut(other, |node| node.set_attribute("id", "filter-form".into()));
+        let after_mut = tree.query_selector_all("#filter-form option").unwrap();
+        assert_eq!(after_mut.len(), 3);
+
+        // 4. Quirks mode matches `#id` ASCII-case-insensitively.
+        let quirks_tree = parse_html(
+            "<div id='Catalog'><span class='item'>Q</span></div>",
+        );
+        assert!(quirks_tree.is_quirks());
+        let q = quirks_tree.query_selector_all("#catalog .item").unwrap();
+        assert_eq!(q.len(), 1);
+        assert_eq!(quirks_tree.text_content(q[0]), "Q");
+
+        // 5. remove_child followed by re-append must still find `#id` matches.
+        let reattach_tree = parse_html(
+            "<!doctype html><html><body><div id='box'><em>hi</em></div></body></html>",
+        );
+        let body = reattach_tree.query_selector("body").unwrap().unwrap();
+        let box_node = reattach_tree.get_element_by_id("box").unwrap();
+        reattach_tree.remove_child(box_node);
+        assert!(reattach_tree.query_selector_all("#box em").unwrap().is_empty());
+        reattach_tree.append_child(body, box_node);
+        assert_eq!(reattach_tree.query_selector_all("#box em").unwrap().len(), 1);
     }
 
     #[test]

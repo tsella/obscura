@@ -248,15 +248,24 @@ impl TreeSink for DomTree {
                         } else {
                             None
                         }?;
-                        (depth <= MAX_PARSER_DEPTH).then_some((*parent, Some(depth)))
+                        Some(depth)
                     },
                 );
-                let (insertion_parent, depth, attached) = if let Some((ins, depth)) = cached {
-                    let attached = self.append_child_checked(ins, node_id);
-                    (ins, depth, attached)
-                } else {
+                let (insertion_parent, depth, attached) = {
                     let mut inner = self.borrow_inner_mut_raw();
-                    let (ins, depth) = Self::parser_insertion_parent_inner(&inner, *parent);
+                    let (ins, depth) = match cached {
+                        Some(depth) if depth <= MAX_PARSER_DEPTH => (*parent, Some(depth)),
+                        Some(depth) => {
+                            let up = inner
+                                .nodes
+                                .get(parent.index())
+                                .and_then(Option::as_ref)
+                                .and_then(|node| node.parent)
+                                .unwrap_or(*parent);
+                            (up, Some(depth - 1))
+                        }
+                        None => Self::parser_insertion_parent_inner(&inner, *parent),
+                    };
                     let attached = self.append_child_with_inner(&mut inner, ins, node_id);
                     (ins, depth, attached)
                 };
@@ -431,7 +440,7 @@ impl TreeSink for DomTree {
 }
 
 fn estimated_node_capacity(html: &str) -> usize {
-    (html.len() / 24).clamp(8, 131_072)
+    (html.len() / 16).clamp(8, 131_072)
 }
 
 pub fn parse_html(html: &str) -> DomTree {
