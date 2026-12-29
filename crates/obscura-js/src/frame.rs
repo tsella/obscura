@@ -435,6 +435,19 @@ impl FrameRealm {
         parent: &mut ObscuraJsRuntime,
         load_external: impl Fn(&str) -> Option<String>,
     ) -> Vec<String> {
+        self.run_document_scripts_async_until(parent, load_external, None)
+            .await
+    }
+
+    /// Variant of [`Self::run_document_scripts_async`] that clamps the frame's
+    /// script and ES-module execution budget to an optional outer navigation
+    /// deadline (`min(outer_deadline, FRAME_MODULE_BATCH_BUDGET_MS)`).
+    pub async fn run_document_scripts_async_until(
+        &self,
+        parent: &mut ObscuraJsRuntime,
+        load_external: impl Fn(&str) -> Option<String>,
+        outer_deadline: Option<tokio::time::Instant>,
+    ) -> Vec<String> {
         let scripts = match self.list_scripts() {
             Ok(scripts) => scripts,
             Err(error) => return vec![error],
@@ -449,6 +462,10 @@ impl FrameRealm {
 
         // Phase 2: non-deferred classic scripts in document order.
         for (index, script) in scripts.iter().enumerate() {
+            if outer_deadline.is_some_and(|dl| tokio::time::Instant::now() >= dl) {
+                problems.push("frame scripts exceeded navigation deadline".to_string());
+                return problems;
+            }
             if !script.is_classic() || script.is_deferred_external() || script.nomodule {
                 continue;
             }
@@ -457,9 +474,17 @@ impl FrameRealm {
 
         // Phase 3: deferred classic external scripts + `<script type="module">`
         // interleaved in document order under one shared wall-clock deadline.
-        let deadline = tokio::time::Instant::now()
+        let batch_deadline = tokio::time::Instant::now()
             + tokio::time::Duration::from_millis(crate::frame_modules::FRAME_MODULE_BATCH_BUDGET_MS);
+        let deadline = match outer_deadline {
+            Some(outer) => outer.min(batch_deadline),
+            None => batch_deadline,
+        };
         for (index, script) in scripts.iter().enumerate() {
+            if tokio::time::Instant::now() >= deadline {
+                problems.push("frame scripts exceeded navigation deadline".to_string());
+                break;
+            }
             if script.is_deferred_external() {
                 if script.nomodule {
                     continue;

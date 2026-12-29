@@ -1469,6 +1469,22 @@ impl Page {
         js_in_flight.saturating_add(client_in_flight)
     }
 
+    /// Combine the JS runtime's event-loop activity counter with the live
+    /// child-frame count so `wait_for_quiescence` detects frame attachments or
+    /// detachments without oscillating when `self.frames.len() > 0`.
+    #[inline]
+    fn combine_quiescence_activity(js_generation: u64, frame_count: usize) -> u64 {
+        js_generation ^ (frame_count as u64).rotate_left(32)
+    }
+
+    #[inline]
+    fn quiescence_activity_token(&self) -> u64 {
+        Self::combine_quiescence_activity(
+            self.js.as_ref().map_or(0, |js| js.activity_generation()),
+            self.frames.len(),
+        )
+    }
+
     /// Event-driven readiness barrier: waits until `in_flight_requests() == 0`
     /// and DOM/JS `activity_generation` stays unchanged for `quiet_window_ms`,
     /// bounded by `deadline_ms`. Returns `true` if quiescence was reached.
@@ -1487,8 +1503,7 @@ impl Page {
             js.pump_event_loop_bounded(drain_ms).await;
         }
 
-        let mut last_activity = self.js.as_ref().map_or(0, |js| js.activity_generation())
-            ^ (self.frames.len() as u64).rotate_left(32);
+        let mut last_activity = self.quiescence_activity_token();
         let mut quiet_since: Option<Instant> = (self.in_flight_requests() == 0).then(Instant::now);
 
         loop {
@@ -1499,8 +1514,7 @@ impl Page {
             let remaining_deadline = deadline.saturating_sub(elapsed);
 
             let in_flight = self.in_flight_requests();
-            let cur_activity = self.js.as_ref().map_or(0, |js| js.activity_generation())
-                ^ (self.frames.len() as u64).rotate_left(32);
+            let cur_activity = self.quiescence_activity_token();
 
             if in_flight == 0 && cur_activity == last_activity {
                 let since = *quiet_since.get_or_insert_with(Instant::now);
@@ -1517,19 +1531,21 @@ impl Page {
                             // Activity woke the loop; drain synchronously bounded microtasks.
                             let rem_ms = deadline.saturating_sub(start.elapsed()).as_millis().clamp(1, 25) as u64;
                             js.pump_event_loop_bounded(rem_ms).await;
-                            let next_act = js.activity_generation();
+                            let next_act = Self::combine_quiescence_activity(
+                                js.activity_generation(),
+                                self.frames.len(),
+                            );
                             if next_act != last_activity || self.in_flight_requests() > 0 {
                                 last_activity = next_act;
                                 quiet_since = None;
                             }
                         }
                         _ = tokio::time::sleep(wait_dur) => {
-                            if self.in_flight_requests() == 0
-                                && self.js.as_ref().map_or(0, |j| j.activity_generation()) == last_activity
-                            {
+                            let next_act = self.quiescence_activity_token();
+                            if self.in_flight_requests() == 0 && next_act == last_activity {
                                 return true;
                             }
-                            last_activity = self.js.as_ref().map_or(0, |j| j.activity_generation());
+                            last_activity = next_act;
                             quiet_since = None;
                         }
                     }
@@ -2247,6 +2263,227 @@ mod tests {
         assert!(
             !refs.iter().any(|r| r.accessible_name.contains("Should Skip")),
             "hidden subtree must be skipped"
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn wait_for_quiescence_settles_promptly_with_attached_child_iframe() {
+        use std::time::{Duration, Instant};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 2048];
+                    let n = stream.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let path = req
+                        .lines()
+                        .next()
+                        .and_then(|l| l.split_whitespace().nth(1))
+                        .unwrap_or("/");
+                    let body = if path == "/child" {
+                        "<!doctype html><html><body><p>Child Ready</p></body></html>"
+                    } else {
+                        "<!doctype html><html><body><h1>Host</h1><iframe src=\"/child\"></iframe></body></html>"
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let ctx = BrowserContext::with_proxy_options(
+            String::from("quiescence-iframe"),
+            None,
+            false,
+            true,
+            false,
+        );
+        ctx.http_client.set_block_trackers(false);
+        let mut page = Page::new(String::from("quiescence-iframe-page"), Arc::new(ctx));
+        let url = format!("http://127.0.0.1:{}/", addr.port());
+        page.navigate(&url).await.expect("navigate");
+        assert!(
+            page.frame_count() >= 2,
+            "expected at least 1 attached child iframe, got frame_count={}",
+            page.frame_count()
+        );
+
+        let started = Instant::now();
+        let settled = page.wait_for_quiescence(150, 5_000).await;
+        let elapsed = started.elapsed();
+        handle.abort();
+
+        assert!(
+            settled,
+            "quiet page with attached child iframe must reach quiescence instead of timing out"
+        );
+        assert!(
+            elapsed < Duration::from_millis(800),
+            "wait_for_quiescence with attached child iframe stalled for {elapsed:?}"
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn child_iframe_concurrent_scripts_and_stylesheets_preserve_dom_order_and_apply_css() {
+        use std::time::Duration;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 2048];
+                    let n = stream.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let path = req
+                        .lines()
+                        .next()
+                        .and_then(|l| l.split_whitespace().nth(1))
+                        .unwrap_or("/");
+                    let (ct, body) = match path {
+                        "/child.css" => {
+                            tokio::time::sleep(Duration::from_millis(40)).await;
+                            ("text/css", "#box { width: 222px; }")
+                        }
+                        "/s1.js" => {
+                            // Deliberately slower than s2.js to prove concurrent fetch still executes s1 before s2.
+                            tokio::time::sleep(Duration::from_millis(60)).await;
+                            (
+                                "application/javascript",
+                                "window.__order = (window.__order || []).concat(['s1:' + document.styleSheets.length]);",
+                            )
+                        }
+                        "/s2.js" => (
+                            "application/javascript",
+                            "window.__order = (window.__order || []).concat(['s2']);",
+                        ),
+                        "/child" => (
+                            "text/html",
+                            "<!doctype html><html><head><link rel=\"stylesheet\" href=\"/child.css\"></head>\
+                             <body><div id=\"box\">hi</div>\
+                             <script src=\"/s1.js\"></script><script src=\"/s2.js\"></script></body></html>",
+                        ),
+                        _ => (
+                            "text/html",
+                            "<!doctype html><html><body><iframe src=\"/child\"></iframe></body></html>",
+                        ),
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: {ct}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let ctx = BrowserContext::with_proxy_options(
+            String::from("iframe-concurrent-order"),
+            None,
+            false,
+            true,
+            false,
+        );
+        ctx.http_client.set_block_trackers(false);
+        let mut page = Page::new(String::from("iframe-concurrent-order-page"), Arc::new(ctx));
+        let url = format!("http://127.0.0.1:{}/", addr.port());
+        page.navigate(&url).await.expect("navigate");
+        handle.abort();
+
+        assert!(page.frame_count() >= 2);
+        let order = page
+            .evaluate_in_frame(0, "window.__order")
+            .expect("evaluate child frame order");
+        assert_eq!(
+            order,
+            serde_json::json!(["s1:1", "s2"]),
+            "external stylesheet must install before scripts and scripts must run in strict DOM order"
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn child_iframe_navigation_respects_tight_navigation_deadline() {
+        use std::time::{Duration, Instant};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 2048];
+                    let n = stream.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let path = req
+                        .lines()
+                        .next()
+                        .and_then(|l| l.split_whitespace().nth(1))
+                        .unwrap_or("/");
+                    if path == "/hang.js" {
+                        tokio::time::sleep(Duration::from_secs(10)).await;
+                    }
+                    let (ct, body) = match path {
+                        "/child" => (
+                            "text/html",
+                            "<!doctype html><html><body><script src=\"/hang.js\"></script></body></html>",
+                        ),
+                        "/hang.js" => ("application/javascript", "window.__hung = true;"),
+                        _ => (
+                            "text/html",
+                            "<!doctype html><html><body><iframe src=\"/child\"></iframe></body></html>",
+                        ),
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: {ct}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let ctx = BrowserContext::with_proxy_options(
+            String::from("iframe-deadline"),
+            None,
+            false,
+            true,
+            false,
+        );
+        ctx.http_client.set_block_trackers(false);
+        let mut page = Page::new(String::from("iframe-deadline-page"), Arc::new(ctx));
+        page.set_navigation_timeout(Duration::from_millis(600));
+        let url = format!("http://127.0.0.1:{}/", addr.port());
+        let started = Instant::now();
+        let _ = page.navigate(&url).await;
+        let elapsed = started.elapsed();
+        handle.abort();
+
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "hanging child-iframe script must be bounded by navigation deadline, elapsed={elapsed:?}"
         );
     }
 }
