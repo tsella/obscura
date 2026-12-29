@@ -2725,6 +2725,8 @@ impl ObscuraJsRuntime {
         child_viewport: (f32, f32),
         nested_iframes: &RuntimeIframeSurfaceSource,
     ) -> Option<obscura_render::Pixmap> {
+        #[cfg(all(feature = "native-webgl", unix))]
+        native_canvas::flush_for_capture(child_state);
         let mut state = child_state.try_borrow_mut().ok()?;
         if state.dom.is_none() {
             return None;
@@ -2767,6 +2769,8 @@ impl ObscuraJsRuntime {
         animation_sample_time: obscura_render::AnimationSampleTime,
         surface_color: [u8; 4],
     ) -> Option<obscura_render::Pixmap> {
+        #[cfg(all(feature = "native-webgl", unix))]
+        native_canvas::flush_for_capture(&self.state);
         let iframe_surfaces = self.collect_iframe_surfaces(&self.state, viewport, None, 0);
         let paint_started = std::time::Instant::now();
         let mut state = self.state.borrow_mut();

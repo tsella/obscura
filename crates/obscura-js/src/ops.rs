@@ -227,6 +227,7 @@ pub(crate) enum TrackedGlObject {
     Texture(u32),
     Framebuffer(u32),
     Sync(u32),
+    Query(u32),
 }
 
 #[cfg(all(feature = "native-webgl", unix))]
@@ -3847,7 +3848,7 @@ fn op_dom_set_attribute(
         let shared = frame_state(state, frame_id);
         let mut gs = shared.borrow_mut();
         let node_id = NodeId::new(nid);
-        #[cfg(all(feature = "native-webgl", target_os = "linux"))]
+        #[cfg(all(feature = "native-webgl", unix))]
         if !gs.canvas_surfaces.is_empty() {
             let nid_str = nid.to_string();
             let payload = format!("{name}\0{value}");
@@ -3937,7 +3938,7 @@ fn op_dom_remove_attribute(
         let shared = frame_state(state, frame_id);
         let mut gs = shared.borrow_mut();
         let node_id = NodeId::new(nid);
-        #[cfg(all(feature = "native-webgl", target_os = "linux"))]
+        #[cfg(all(feature = "native-webgl", unix))]
         if !gs.canvas_surfaces.is_empty() {
             let nid_str = nid.to_string();
             gs.reset_native_canvas_for_attribute("remove_attribute", &nid_str, name);
