@@ -157,6 +157,21 @@ globalThis.dispatchEvent = function(event) {
 
 let _domMutationEpoch = 0;
 let _treeMutationEpoch = 0;
+// Bounded per-realm DOM read caches keyed strictly by numeric NodeId (never
+// wrapper refs) and validated against Rust `dom.mutation_generation()` so both
+// JS and native Rust DOM mutations invalidate them immediately.
+const _DOM_READ_CACHE_LIMIT = 256;
+let _domReadCacheGen = -1;
+const _domIdCache = new Map();
+const _domQueryCache = new Map();
+function _syncDomReadCache() {
+  const gen = __obscuraCore.ops.op_dom_mutation_generation(_realmFrameId);
+  if (gen !== _domReadCacheGen) {
+    _domReadCacheGen = gen;
+    _domIdCache.clear();
+    _domQueryCache.clear();
+  }
+}
 let _activeFontDemandSet = null;
 let _fontFaceIdentitySheets = null;
 const _DOM_MUTATION_COMMANDS = new Set([
@@ -4400,7 +4415,7 @@ function _replaceCharacterData(node, offset, count, value) {
       else if (point.offset > offset) point.offset = offset;
     });
   }
-  if (globalThis.__mutationObservers?.length) {
+  if (_hasMutationObservers()) {
     globalThis.__notifyMutation('characterData', node._nid, [], [], null, old);
   }
 }
@@ -5677,7 +5692,7 @@ class Element extends Node {
     const leavingCustomElements = _connectedCustomElementsIn(this, false);
     let oldChildren = [];
     let newChildren = [];
-    if (globalThis.__mutationObservers?.length) {
+    if (_hasMutationObservers()) {
       oldChildren = _domParse("child_nodes", this._nid) || [];
     }
     const html = String(v ?? "");
@@ -5688,7 +5703,7 @@ class Element extends Node {
     if (!plain) _registerWindowNamedTree(this);
     _reconcileWindowNamedProperties(previousWindowNames);
     if (!plain) _connectInsertedResources(this, html);
-    if (globalThis.__mutationObservers?.length) {
+    if (_hasMutationObservers()) {
       newChildren = _domParse("child_nodes", this._nid) || [];
       globalThis.__notifyMutation('childList', this._nid, newChildren, oldChildren);
     }
@@ -5864,7 +5879,7 @@ class Element extends Node {
     const previousWindowName = (n === "id" || n === "name")
       ? this.getAttribute(n)
       : null;
-    const observedOldValue = _attributeOldValuesWanted() ? this.getAttribute(n) : null;
+    const observedOldValue = _hasMutationObservers() && _attributeOldValuesWanted() ? this.getAttribute(n) : null;
     const customOldValue = _customElementObserves(this, n) ? this.getAttribute(n) : undefined;
     const written = this._treeDetachedExact && _isNodeIndex(this._nid)
       ? __obscuraCore.ops.op_dom_set_detached_attribute(this._nid, n, value, _realmFrameId)
@@ -5923,7 +5938,7 @@ class Element extends Node {
     const detailsWasOpen = this.localName === 'details' && ns === '' && localName === 'open'
       ? this.hasAttribute('open')
       : null;
-    const observedOldValue = _attributeOldValuesWanted() ? this.getAttributeNS(ns, localName) : null;
+    const observedOldValue = _hasMutationObservers() && _attributeOldValuesWanted() ? this.getAttributeNS(ns, localName) : null;
     const customOldValue = _customElementObserves(this, localName) ? this.getAttributeNS(ns, localName) : undefined;
     _dom("set_attribute_ns", this._nid, ns + "\0" + n + "\0" + value);
     if (ns === '') _eventHandlerAttributeChanged(this, n);
@@ -6001,7 +6016,20 @@ class Element extends Node {
     return this._attributes;
   }
   getAttributeNS(ns, n) { return _domParse("get_attribute_ns", this._nid, String(ns == null ? "" : ns) + "\0" + String(n)); }
-  querySelector(s) { return _wrapEl(+_dom("query_selector_scoped", this._nid, s)); }
+  querySelector(s) {
+    const sel = String(s);
+    const nid = this._nid;
+    if (!sel.includes(':') && _isNodeIndex(nid)) {
+      _syncDomReadCache();
+      const key = `${nid}\0${sel}`;
+      const hit = _domQueryCache.get(key);
+      if (hit !== undefined) return _wrapEl(hit);
+      const found = __obscuraCore.ops.op_dom_query_selector_scoped(nid, sel, _realmFrameId);
+      if (found >= -1 && _domQueryCache.size < _DOM_READ_CACHE_LIMIT) _domQueryCache.set(key, found);
+      return _wrapEl(found);
+    }
+    return _wrapEl(__obscuraCore.ops.op_dom_query_selector_scoped(nid >>> 0, sel, _realmFrameId));
+  }
   querySelectorAll(s) {
     const ids = _domParse("query_selector_all_scoped", this._nid, s) || [];
     return _relevantNodeList(this, _elementNodeList(ids));
@@ -8245,13 +8273,28 @@ class Document extends Node {
     const needle = `${id}`;
     if (needle === "") return null;
     if (this._detached) return _wrapEl(+_dom("get_element_by_id_scoped", this._nid, needle));
-    return _wrapEl(+_dom("get_element_by_id", needle));
+    _syncDomReadCache();
+    const hit = _domIdCache.get(needle);
+    if (hit !== undefined) return _wrapEl(hit);
+    const found = __obscuraCore.ops.op_dom_get_element_by_id(needle, _realmFrameId);
+    if (_domIdCache.size < _DOM_READ_CACHE_LIMIT) _domIdCache.set(needle, found);
+    return _wrapEl(found);
   }
   querySelector(s) {
     const method = _documentRealmMember(this, 'querySelector');
     if (method) return Reflect.apply(method, this, [s]);
-    if (this._detached) return _wrapEl(+_dom("query_selector_scoped", this._nid, s));
-    return _wrapEl(__obscuraCore.ops.op_dom_query_selector(String(s), _realmFrameId));
+    const sel = String(s);
+    if (this._detached) return _wrapEl(__obscuraCore.ops.op_dom_query_selector_scoped(this._nid >>> 0, sel, _realmFrameId));
+    if (!sel.includes(':')) {
+      _syncDomReadCache();
+      const key = `0\0${sel}`;
+      const hit = _domQueryCache.get(key);
+      if (hit !== undefined) return _wrapEl(hit);
+      const found = __obscuraCore.ops.op_dom_query_selector(sel, _realmFrameId);
+      if (found >= -1 && _domQueryCache.size < _DOM_READ_CACHE_LIMIT) _domQueryCache.set(key, found);
+      return _wrapEl(found);
+    }
+    return _wrapEl(__obscuraCore.ops.op_dom_query_selector(sel, _realmFrameId));
   }
   querySelectorAll(s) {
     const method = _documentRealmMember(this, 'querySelectorAll');
@@ -8851,7 +8894,20 @@ class DocumentFragment extends Node {
     _disconnectCustomElements(leavingCustomElements);
     _connectCustomElements(this, false);
   }
-  querySelector(s) { return _wrapEl(+_dom("query_selector_scoped", this._nid, s)); }
+  querySelector(s) {
+    const sel = String(s);
+    const nid = this._nid;
+    if (!sel.includes(':') && _isNodeIndex(nid)) {
+      _syncDomReadCache();
+      const key = `${nid}\0${sel}`;
+      const hit = _domQueryCache.get(key);
+      if (hit !== undefined) return _wrapEl(hit);
+      const found = __obscuraCore.ops.op_dom_query_selector_scoped(nid, sel, _realmFrameId);
+      if (found >= -1 && _domQueryCache.size < _DOM_READ_CACHE_LIMIT) _domQueryCache.set(key, found);
+      return _wrapEl(found);
+    }
+    return _wrapEl(__obscuraCore.ops.op_dom_query_selector_scoped(nid >>> 0, sel, _realmFrameId));
+  }
   querySelectorAll(s) {
     const ids = _domParse("query_selector_all_scoped", this._nid, s) || [];
     return _relevantNodeList(this, _elementNodeList(ids));
@@ -12116,6 +12172,34 @@ globalThis.__obscura_recompute_media_queries = () => {
 // getComputedStyle() repeatedly on the same few roots; rebuilding and parsing
 // several hundred properties for every wrapper dominated real-page startup.
 const _computedStyleSnapshotCache = new WeakMap();
+const _computedStylePseudoCache = new WeakMap();
+const _computedStyleDefaultsKebab = Object.freeze({
+  display: 'block', visibility: 'visible', opacity: '1',
+  position: 'static', overflow: 'visible',
+  top: 'auto', right: 'auto', bottom: 'auto', left: 'auto',
+  transform: 'none', 'transform-origin': '0px 0px',
+  transition: 'none', animation: 'none',
+  float: 'none', clear: 'none',
+  margin: '0px', padding: '0px',
+  'margin-top': '0px', 'margin-right': '0px', 'margin-bottom': '0px', 'margin-left': '0px',
+  'padding-top': '0px', 'padding-right': '0px', 'padding-bottom': '0px', 'padding-left': '0px',
+  'font-size': '16px', 'line-height': 'normal', 'font-weight': '400',
+  'letter-spacing': 'normal',
+  'contain-intrinsic-size': 'none', 'contain-intrinsic-width': 'none', 'contain-intrinsic-height': 'none',
+  'font-family': 'Times',
+  color: 'rgb(0, 0, 0)', 'background-color': 'rgba(0, 0, 0, 0)',
+  'border-width': '0px', 'border-style': 'none', 'border-color': 'rgb(0, 0, 0)',
+  'border-top-width': '0px', 'border-right-width': '0px',
+  'border-bottom-width': '0px', 'border-left-width': '0px',
+  'border-radius': '0px',
+  'z-index': 'auto', 'pointer-events': 'auto',
+  'box-sizing': 'content-box', cursor: 'auto',
+  'white-space': 'normal', 'text-align': 'start',
+  'flex-flow': 'row nowrap', 'flex-direction': 'row', 'flex-wrap': 'nowrap', 'align-items': 'normal',
+  'justify-content': 'normal', gap: 'normal',
+  'grid-template-columns': 'none', 'grid-template-rows': 'none',
+  'will-change': 'auto', 'backface-visibility': 'visible',
+});
 globalThis.getComputedStyle = (el, pseudo = '') => {
   if (!el) el = document.body || {};
   // Resolve foreign elements in their document's realm, including its live
@@ -12128,26 +12212,47 @@ globalThis.getComputedStyle = (el, pseudo = '') => {
   pseudo = String(pseudo || '').toLowerCase();
   const style = el?.style || el?._style || new CSSStyleDeclaration();
   // Render builds expose one immutable snapshot from the retained final
-  // cascade/layout. The native snapshot is shared per element and epoch while
-  // each call still returns a distinct, live CSSStyleDeclaration proxy.
+  // cascade/layout. The native snapshot is shared per element and generation
+  // while each call still returns a distinct, live CSSStyleDeclaration proxy.
   const cacheable = (typeof el === 'object' && el !== null) || typeof el === 'function';
-  let snapshot = !pseudo && cacheable ? _computedStyleSnapshotCache.get(el) : null;
+  let snapshot = null;
+  if (cacheable) {
+    if (!pseudo) {
+      snapshot = _computedStyleSnapshotCache.get(el);
+      if (!snapshot) {
+        snapshot = { rendered: null, epoch: -1, styleGen: -1, viewportWidth: -1, viewportHeight: -1, names: [], complete: false };
+        _computedStyleSnapshotCache.set(el, snapshot);
+      }
+    } else if (pseudo === '::before' || pseudo === '::after' || pseudo === ':before' || pseudo === ':after') {
+      let byPseudo = _computedStylePseudoCache.get(el);
+      if (!byPseudo) {
+        byPseudo = new Map();
+        _computedStylePseudoCache.set(el, byPseudo);
+      }
+      snapshot = byPseudo.get(pseudo);
+      if (!snapshot) {
+        snapshot = { rendered: null, epoch: -1, styleGen: -1, viewportWidth: -1, viewportHeight: -1, names: [], complete: false };
+        if (byPseudo.size < 4) byPseudo.set(pseudo, snapshot);
+      }
+    }
+  }
   if (!snapshot) {
-    snapshot = { rendered: null, epoch: -1, viewportWidth: -1, viewportHeight: -1, names: [], complete: false };
-    if (!pseudo && cacheable) _computedStyleSnapshotCache.set(el, snapshot);
+    snapshot = { rendered: null, epoch: -1, styleGen: -1, viewportWidth: -1, viewportHeight: -1, names: [], complete: false };
   }
   const refreshRendered = (property = '') => {
     const viewportWidth = globalThis.innerWidth, viewportHeight = globalThis.innerHeight;
+    const styleGen = __obscuraCore.ops.op_dom_style_generation(_realmFrameId);
     const hasRunningAnimation = typeof _animationsForTarget === 'function'
       && _animationsForTarget(el).some(animation => animation.playState === 'running');
     // CSS keyframes can advance between tasks without a DOM mutation.
     // Only style results from animated renders need a task check.
-    if (snapshot.epoch === _domMutationEpoch && !hasRunningAnimation
+    if (snapshot.epoch === _domMutationEpoch && snapshot.styleGen === styleGen && !hasRunningAnimation
         && (snapshot.task === undefined || snapshot.task === __obscuraCore.ops.op_javascript_task_generation())
         && snapshot.viewportWidth === viewportWidth && snapshot.viewportHeight === viewportHeight
         && (snapshot.complete || (property && snapshot.rendered
             && Object.prototype.hasOwnProperty.call(snapshot.rendered, property)))) return;
     snapshot.epoch = _domMutationEpoch;
+    snapshot.styleGen = styleGen;
     snapshot.viewportWidth = viewportWidth;
     snapshot.viewportHeight = viewportHeight;
     snapshot.rendered = null;
@@ -12190,34 +12295,6 @@ globalThis.getComputedStyle = (el, pseudo = '') => {
     } catch (e) { return null; }
   };
 
-  const defaultsKebab = {
-    display: 'block', visibility: 'visible', opacity: '1',
-    position: 'static', overflow: 'visible',
-    top: 'auto', right: 'auto', bottom: 'auto', left: 'auto',
-    transform: 'none', 'transform-origin': '0px 0px',
-    transition: 'none', animation: 'none',
-    float: 'none', clear: 'none',
-    margin: '0px', padding: '0px',
-    'margin-top': '0px', 'margin-right': '0px', 'margin-bottom': '0px', 'margin-left': '0px',
-    'padding-top': '0px', 'padding-right': '0px', 'padding-bottom': '0px', 'padding-left': '0px',
-    'font-size': '16px', 'line-height': 'normal', 'font-weight': '400',
-    'letter-spacing': 'normal',
-    'contain-intrinsic-size': 'none', 'contain-intrinsic-width': 'none', 'contain-intrinsic-height': 'none',
-    'font-family': 'Times',
-    color: 'rgb(0, 0, 0)', 'background-color': 'rgba(0, 0, 0, 0)',
-    'border-width': '0px', 'border-style': 'none', 'border-color': 'rgb(0, 0, 0)',
-    'border-top-width': '0px', 'border-right-width': '0px',
-    'border-bottom-width': '0px', 'border-left-width': '0px',
-    'border-radius': '0px',
-    'z-index': 'auto', 'pointer-events': 'auto',
-    'box-sizing': 'content-box', cursor: 'auto',
-    'white-space': 'normal', 'text-align': 'start',
-    'flex-flow': 'row nowrap', 'flex-direction': 'row', 'flex-wrap': 'nowrap', 'align-items': 'normal',
-    'justify-content': 'normal', gap: 'normal',
-    'grid-template-columns': 'none', 'grid-template-rows': 'none',
-    'will-change': 'auto', 'backface-visibility': 'visible',
-  };
-
   const lookup = (rawProp) => {
     if (typeof rawProp !== 'string') return '';
     let kebab = rawProp.replace(/([A-Z])/g, '-$1').toLowerCase();
@@ -12245,8 +12322,8 @@ globalThis.getComputedStyle = (el, pseudo = '') => {
     }
     const dim = dimensionFor(kebab);
     if (dim != null) return dim;
-    if (defaultsKebab[rawProp]) return defaultsKebab[rawProp];
-    if (defaultsKebab[kebab]) return defaultsKebab[kebab];
+    if (_computedStyleDefaultsKebab[rawProp]) return _computedStyleDefaultsKebab[rawProp];
+    if (_computedStyleDefaultsKebab[kebab]) return _computedStyleDefaultsKebab[kebab];
     return '';
   };
 
@@ -13245,7 +13322,7 @@ function _queueTreeMutationRecord(target, addedNodes, removedNodes, previousSibl
 // Node-id entry point kept for the native-backed callers (innerHTML,
 // attributes, character data).
 globalThis.__notifyMutation = function(type, target_nid, addedNodes, removedNodes, attributeName, oldValue, attributeNamespace) {
-  if (!globalThis.__mutationObservers.length) return;
+  if (!_hasMutationObservers()) return;
   const target = _wrap(target_nid);
   if (!target) return;
   _queueMutationRecord(type, target, {
