@@ -1471,6 +1471,8 @@ pub struct LayoutStyle {
     pub border_model: Option<Box<BorderModel>>,
 }
 
+const _: () = assert!(std::mem::size_of::<LayoutStyle>() <= 504);
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum BorderCascadeSide {
     Top,
