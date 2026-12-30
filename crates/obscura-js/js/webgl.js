@@ -1573,7 +1573,25 @@ const __obscuraCreateWebGL = (() => {
       default: return null;
     }
   }
-  function imagePixels(s, image, canvas, imageData) {
+  function isAuthenticElement(el) {
+    return el != null && typeof el === 'object'
+      && (Object.prototype.hasOwnProperty.call(el, '_nid') || Object.prototype.hasOwnProperty.call(el, _elementSlot));
+  }
+  function imagePixels(s, image, canvas, imageData, imageBitmap) {
+    if (imageBitmap) {
+      if (imageBitmap.closed || !Number.isInteger(imageBitmap.width) || !Number.isInteger(imageBitmap.height)
+          || imageBitmap.width <= 0 || imageBitmap.height <= 0 || !imageBitmap.data) {
+        error(s, INVALID_VALUE); return null;
+      }
+      const width = imageBitmap.width, height = imageBitmap.height;
+      const size = width * height * 4;
+      if (width > 4096 || height > 4096 || size > 8388608) { error(s, OUT_OF_MEMORY); return null; }
+      const kind = typedArrayKind(imageBitmap.data);
+      if ((kind !== 'Uint8ClampedArray' && kind !== 'Uint8Array') || byteLength(imageBitmap.data) !== size) {
+        error(s, INVALID_VALUE); return null;
+      }
+      return { width, height, data: new BufferBytes(byteBuffer(imageBitmap.data), byteOffset(imageBitmap.data), size) };
+    }
     if (canvas || imageData) {
       const offscreen = canvas && _getOffscreenCanvas(image);
       if (canvas && !offscreen && _nodeDocumentOf(image) !== globalThis.document) { error(s, INVALID_OPERATION); return null; }
@@ -1604,7 +1622,7 @@ const __obscuraCreateWebGL = (() => {
       }
       return { width, height, data: new BufferBytes(byteBuffer(pixels), byteOffset(pixels), size) };
     }
-    if (_nodeDocumentOf(image) !== globalThis.document) { error(s, INVALID_OPERATION); return null; }
+    if (_cache.get(image._nid) !== image || _nodeDocumentOf(image) !== globalThis.document) { error(s, INVALID_OPERATION); return null; }
     const result = ops.op_canvas_image_pixels(image._nid, _realmFrameId);
     if (!result || result.length < 8) { error(s, INVALID_VALUE); return null; }
     const header = new DataView(result.buffer, result.byteOffset, result.byteLength);
@@ -1692,13 +1710,19 @@ const __obscuraCreateWebGL = (() => {
     if (!bpt) { error(s, INVALID_ENUM); return; }
     const t = resource(s, (cube ? s.cubes : s.textures).get(s.activeTexture), 'Texture'); if (!t) return;
     let data;
+    const isVideoSource = pixels instanceof HTMLVideoElement && isAuthenticElement(pixels);
+    const isImageSource = pixels instanceof HTMLImageElement && isAuthenticElement(pixels);
+    const isBitmapSource = !!_getImageBitmap(pixels);
     const isDomImage = pixels != null && !isArrayBufferView(pixels) && (
-      _canvasHas(pixels) || !!_getOffscreenCanvas(pixels) || !!_getCanvasImageData(pixels) || pixels instanceof HTMLImageElement
+      _canvasHas(pixels) || !!_getOffscreenCanvas(pixels) || !!_getCanvasImageData(pixels)
+      || isBitmapSource || isImageSource || isVideoSource
     );
     if (isDomImage) {
+      if (isVideoSource) { error(s, INVALID_VALUE); return; }
       const canvas = _canvasHas(pixels) || !!_getOffscreenCanvas(pixels);
       const imageData = _getCanvasImageData(pixels);
-      const image = imagePixels(s, pixels, canvas, imageData);
+      const imageBitmap = _getImageBitmap(pixels);
+      const image = imagePixels(s, pixels, canvas, imageData, imageBitmap);
       if (!image) return;
       width = image.width; height = image.height;
       data = packTightTextureBytes(s, image.data, 0, width, height, 1, 4);
@@ -1769,10 +1793,12 @@ const __obscuraCreateWebGL = (() => {
     }
     const canvas = imageOverload && (_canvasHas(pixels) || !!_getOffscreenCanvas(pixels));
     const imageData = imageOverload && _getCanvasImageData(pixels);
-    const video = imageOverload && pixels instanceof HTMLVideoElement;
+    const imageBitmap = imageOverload && _getImageBitmap(pixels);
+    const video = imageOverload && pixels instanceof HTMLVideoElement && isAuthenticElement(pixels);
+    const imgEl = imageOverload && pixels instanceof HTMLImageElement && isAuthenticElement(pixels);
     if (imageOverload) {
-      if (!canvas && !imageData && ((!video && !(pixels instanceof HTMLImageElement)) || _cache.get(pixels._nid) !== pixels)) {
-        throw new TypeError('Expected ImageData or an image, video or canvas from this document');
+      if (!canvas && !imageData && !imageBitmap && !video && !imgEl) {
+        throw new TypeError('Expected ImageData, ImageBitmap, image, video or canvas');
       }
     } else if (pixels != null && !isArrayBufferView(pixels)) throw new TypeError('Expected an ArrayBufferView');
     if (!alive(s)) return;
@@ -1790,7 +1816,7 @@ const __obscuraCreateWebGL = (() => {
     const t = resource(s, (cube ? s.cubes : s.textures).get(s.activeTexture), 'Texture'); if (!t) return;
     let image;
     if (imageOverload) {
-      image = imagePixels(s, pixels, canvas, imageData); if (!image) return;
+      image = imagePixels(s, pixels, canvas, imageData, imageBitmap); if (!image) return;
       width = image.width; height = image.height;
     }
     if (width < 0 || height < 0 || width > 4096 || height > 4096) { error(s, INVALID_VALUE); return; }
