@@ -1284,6 +1284,12 @@ fn text_shape_cache_record_probe(
     });
 }
 
+fn has_non_crlf_bidi_separator(text: &str) -> bool {
+    text.contains([
+        '\u{001C}', '\u{001D}', '\u{001E}', '\u{0085}', '\u{2028}', '\u{2029}',
+    ])
+}
+
 fn materialize_deferred(font_system: &mut FontSystem, item: &mut InlineItem) {
     let Some(deferred) = item.deferred.take() else {
         return;
@@ -2564,7 +2570,7 @@ impl TextEngine {
             && clear_breaks.is_empty()
             && spans[0].1.variations.is_none()
             && text_len <= MAX_TEXT_SHAPE_CACHE_TEXT_LEN
-            && !spans[0].0.contains(['\u{2028}', '\u{2029}']);
+            && !has_non_crlf_bidi_separator(&spans[0].0);
         let shape_cache_key = deferrable_single_span.then(|| {
             TextShapeKey::new(
                 self.load_emoji,
@@ -2732,7 +2738,7 @@ impl TextEngine {
         });
         let defaults = Attrs::new().family(Family::Name(FAMILY));
         if !template_hit {
-            if single_span && !spans[0].0.contains(['\u{2028}', '\u{2029}']) {
+            if single_span && !has_non_crlf_bidi_separator(&spans[0].0) {
                 let variation_index = spans[0]
                     .1
                     .variations
